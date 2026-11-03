@@ -1,0 +1,7 @@
+__pycache__/
+ext/
+inputs/
+outputs/
+*.mp4
+*.mkv
+*.webm
