@@ -7,7 +7,7 @@ official `.pth` files, read without torch.
 ## Setup
 
 ```sh
-pip install moderngl numpy pillow        # torch only needed for tests/compare
+pip install moderngl numpy pillow tqdm   # torch only needed for tests/compare; tqdm only for the tile bar
 ./fetch_model.sh                         # weights -> ext/weights; add --ncnn-bin for the comparison binary
 ```
 
@@ -16,13 +16,13 @@ Runs headless through EGL (`moderngl.create_standalone_context(backend="egl")`).
 ## Usage
 
 ```sh
-python gl_esrgan.py in.png -o out.png [-m x4plus|animevideov3] [--tile 256 --tile-pad 10]
+python gl_esrgan.py in.png -o out.png [-m x4plus|animevideov3] [--tile 256 --tile-pad 10] [--no-progress]
 python run_gl_video.py in.mp4 out.mkv [-m animevideov3] [-s 2] [-t SECONDS]   # ffmpeg pipes, audio copied
 ```
 
 ```python
 from gl_esrgan import GLESRGAN
-g = GLESRGAN("animevideov3")           # or "x4plus"; tile=0 disables tiling
+g = GLESRGAN("animevideov3")           # or "x4plus"; tile=0 disables tiling; progress=True shows a tile bar
 big = g(img)                           # uint8 HxWx3 -> uint8 4Hx4Wx3
 raw = g.upscale_bytes(rgb24, h, w)     # tight RGB24 in/out, for ffmpeg rawvideo pipes
 ```

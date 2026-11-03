@@ -253,9 +253,9 @@ class GLESRGAN:
   """4x upscaler. `tile`: core tile size in input pixels (0 = whole image), `tile_pad`: context around each tile.
   Images that fit in tile + 2 * tile_pad run in one pass, exactly matching the PyTorch model."""
   def __init__(self, model: str = "x4plus", tile: int | None = None, tile_pad: int = 10, ctx: moderngl.Context | None = None,
-               px: int = 1, ot: int = 4, lx: int = 16, ly: int = 4, weights: str | None = None):
+               px: int = 1, ot: int = 4, lx: int = 16, ly: int = 4, weights: str | None = None, progress: bool = False):
     assert model in MODELS, f"model must be one of {list(MODELS)}"
-    self.model = model
+    self.model, self.progress = model, progress
     self.tile = (256 if model == "x4plus" else 0) if tile is None else tile
     self.tile_pad = tile_pad
     self.ctx = ctx or moderngl.create_standalone_context(backend="egl", require=430)
@@ -319,8 +319,14 @@ class GLESRGAN:
     nh, nw = self.net_size(h, w)
     if (nh, nw) not in self._nets: self._nets[(nh, nw)] = _Net(self, nh, nw)
     net = self._nets[(nh, nw)]
-    for off, valid in self.tiles(h, w):
+    tiles = list(self.tiles(h, w))
+    show = self.progress and len(tiles) > 1
+    if show:
+      from tqdm import tqdm
+      tiles = tqdm(tiles, desc=f"{self.model} {w}x{h}", unit="tile", leave=False)
+    for off, valid in tiles:
       net.run(raw, w, off, out, (SCALE * off[0], SCALE * off[1]), valid)
+      if show: self.ctx.finish()   # dispatches are async; wait so the bar tracks real progress
 
   def upscale_bytes(self, frame, h: int, w: int) -> bytes:
     """4x upscale; returns tight RGB24 bytes (4H x 4W), ready for an ffmpeg rawvideo pipe."""
@@ -344,7 +350,8 @@ if __name__ == "__main__":
   ap.add_argument("-m", "--model", default="x4plus", choices=list(MODELS))
   ap.add_argument("--tile", type=int, help="tile size in input pixels (0 = no tiling; default 256 x4plus, 0 anime)")
   ap.add_argument("--tile-pad", type=int, default=10)
+  ap.add_argument("--no-progress", action="store_true", help="hide the per-tile progress bar")
   args = ap.parse_args()
   img = np.asarray(Image.open(args.input).convert("RGB"))
-  Image.fromarray(GLESRGAN(args.model, args.tile, args.tile_pad)(img)).save(args.out)
+  Image.fromarray(GLESRGAN(args.model, args.tile, args.tile_pad, progress=not args.no_progress)(img)).save(args.out)
   print("wrote", args.out)
