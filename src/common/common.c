@@ -152,18 +152,36 @@ uint8_t *load_rgb(const char *path, int *w, int *h) {
   return stbi_load(path, w, h, &c, 3);
 }
 
-static int save_rgb(const char *path, const uint8_t *rgb, int w, int h) {
+uint8_t *load_rgb_alpha(const char *path, int *w, int *h, uint8_t **alpha) {
+  *alpha = NULL;
+  int c;
+  uint8_t *px = stbi_load(path, w, h, &c, 4);
+  if (!px) return NULL;
+  size_t n = (size_t)*w * *h;
+  int transparent = 0;
+  for (size_t i = 0; i < n && !transparent; i++) transparent = px[i * 4 + 3] != 255;
+  if (transparent) {
+    *alpha = xmalloc_c(n);
+    for (size_t i = 0; i < n; i++) (*alpha)[i] = px[i * 4 + 3];
+  }
+  uint8_t *rgb = xmalloc_c(n * 3);
+  for (size_t i = 0; i < n; i++) memcpy(rgb + i * 3, px + i * 4, 3);
+  free(px);
+  return rgb;
+}
+
+static int save_pixels(const char *path, const uint8_t *px, int w, int h, int channels) {
   const char *ext = path_ext(path);
-  if (ext && !strcmp(ext, "jpg")) return stbi_write_jpg(path, w, h, 3, rgb, 95);
-  return stbi_write_png(path, w, h, 3, rgb, w * 3);
+  if (ext && !strcmp(ext, "jpg")) return stbi_write_jpg(path, w, h, channels, px, 95);
+  return stbi_write_png(path, w, h, channels, px, w * channels);
 }
 
 /* ------------------------------------------------------------------ saver */
 
 typedef struct {
   char *src, *dst;
-  uint8_t *rgb;
-  int w, h;
+  uint8_t *pixels;
+  int w, h, channels;
 } Job;
 
 static pthread_mutex_t g_err_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -209,10 +227,10 @@ static void *saver_main(void *p) {
   while ((j = q_pop(&s->q)) != NULL) {
     if (j->src) {
       if (copy_file(j->src, j->dst) != 0) set_error(fmt_alloc("cannot copy %s to %s: %s", j->src, j->dst, strerror(errno)));
-    } else if (!save_rgb(j->dst, j->rgb, j->w, j->h)) {
+    } else if (!save_pixels(j->dst, j->pixels, j->w, j->h, j->channels)) {
       set_error(fmt_alloc("cannot write %s", j->dst));
     }
-    free(j->src); free(j->dst); free(j->rgb); free(j);
+    free(j->src); free(j->dst); free(j->pixels); free(j);
   }
   return NULL;
 }
@@ -238,11 +256,15 @@ void saver_copy(Saver *s, const char *src, char *dst) {
   q_push(&s->q, j);
 }
 
-void saver_write(Saver *s, char *dst, uint8_t *rgb, int w, int h) {
+static void write_job(Saver *s, char *dst, uint8_t *pixels, int w, int h, int channels) {
   Job *j = new_job(dst);
-  j->rgb = rgb, j->w = w, j->h = h;
+  j->pixels = pixels, j->w = w, j->h = h, j->channels = channels;
   q_push(&s->q, j);
 }
+
+void saver_write(Saver *s, char *dst, uint8_t *rgb, int w, int h) { write_job(s, dst, rgb, w, h, 3); }
+
+void saver_write_rgba(Saver *s, char *dst, uint8_t *rgba, int w, int h) { write_job(s, dst, rgba, w, h, 4); }
 
 void saver_finish(Saver *s) {
   q_close(&s->q);

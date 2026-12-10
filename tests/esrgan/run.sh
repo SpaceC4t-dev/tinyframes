@@ -31,6 +31,13 @@ check "single file" $B/fake -i tests/data/tiny0.png -o "$T/a.png"
 for s in 2 3; do check "-s $s" $B/fake -s $s -i tests/data/tiny0.png -o "$T/s$s.png"; done
 check "jpg output" $B/fake -i tests/data/tiny0.png -o "$T/a.jpg"
 check "jpg input" $B/fake -i "$T/a.jpg" -o "$T/b.png"
+colortype() { od -An -tu1 -j25 -N1 "$1" | tr -d ' '; }   # PNG header: 2 = RGB, 6 = RGBA
+check "transparent input" $B/fake -i tests/data/alpha.png -o "$T/alpha.png"
+[ "$(colortype "$T/alpha.png")" = 6 ] && ok "transparency is kept" || bad "transparency is kept" "color type $(colortype "$T/alpha.png")"
+check "transparent input with -s 2" $B/fake -s 2 -i tests/data/alpha.png -o "$T/alpha2.png"
+[ "$(colortype "$T/alpha2.png")" = 6 ] && ok "-s 2 keeps transparency" || bad "-s 2 keeps transparency"
+[ "$(colortype "$T/a.png")" = 2 ] && ok "opaque input gives an RGB file" || bad "opaque input gives an RGB file"
+check "transparent input to jpg" $B/fake -i tests/data/alpha.png -o "$T/alpha.jpg"
 S="$T/in"; mkdir "$S"; cp tests/data/tiny0.png "$S/x.png"; cp tests/data/odd0.png "$S/y.png"; echo notes > "$S/readme.txt"
 check "directory, mixed sizes" $B/fake -j 1:2:4 -i "$S" -o "$T/deep/out/"
 [ "$(ls "$T/deep/out" | tr '\n' ' ')" = "x.png y.png " ] && ok "directory: output names" || bad "directory: output names" "$(ls "$T/deep/out")"

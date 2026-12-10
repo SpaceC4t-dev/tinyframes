@@ -37,7 +37,8 @@ Usage: tinyesrgan -i infile -o outfile [options]...
 
 With `-g` unset the GPU is used, falling back to the CPU.
 
-Differences from realesrgan-ncnn-vulkan: no webp, no TTA (`-x`), one GPU at a time, and the alpha channel is dropped.
+Differences from realesrgan-ncnn-vulkan: no webp, no TTA (`-x`), and one GPU at a time.
+Transparency is kept in PNG output (the alpha channel is upscaled with bicubic, not by the model).
 `-s 2` and `-s 3` run the 4x model and downscale the result (bicubic). `realesrnet-x4plus` is not part of the fetched
 release; put `realesrnet-x4plus.bin` in the model folder to use it.
 

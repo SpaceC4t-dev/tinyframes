@@ -30,6 +30,7 @@ typedef struct {
 typedef struct {
   char *src, *dst;
   uint8_t *rgb;   /* NULL if src could not be read */
+  uint8_t *alpha; /* NULL if the image is opaque */
   int w, h;
 } Image;
 
@@ -43,14 +44,14 @@ static void *loader_main(void *p) {
   Loader *l = p;
   for (int i = 0; i < l->n; i++) {
     Image *im = &l->images[i];
-    im->rgb = load_rgb(im->src, &im->w, &im->h);
+    im->rgb = load_rgb_alpha(im->src, &im->w, &im->h, &im->alpha);
     q_push(&l->q, im);
   }
   q_close(&l->q);
   return NULL;
 }
 
-/* Bicubic (a = -0.75, no antialiasing, as ncnn's Interp) from the 4x result down to scale x. */
+/* Bicubic (a = -0.75, no antialiasing, as ncnn's Interp): takes the 4x result down to -s, and upscales alpha. */
 static void cubic_weights(double t, double c[4]) {
   const double a = -0.75;
   double d[4] = {1 + t, t, 1 - t, 2 - t};
@@ -58,8 +59,8 @@ static void cubic_weights(double t, double c[4]) {
     c[k] = d[k] <= 1 ? ((a + 2) * d[k] - (a + 3)) * d[k] * d[k] + 1 : ((a * d[k] - 5 * a) * d[k] + 8 * a) * d[k] - 4 * a;
 }
 
-static uint8_t *resize(const uint8_t *src, int sw, int sh, int dw, int dh) {
-  uint8_t *dst = xmalloc_c((size_t)dw * dh * 3);
+static uint8_t *resize(const uint8_t *src, int sw, int sh, int dw, int dh, int channels) {
+  uint8_t *dst = xmalloc_c((size_t)dw * dh * channels);
   for (int y = 0; y < dh; y++) {
     double fy = (y + 0.5) * sh / dh - 0.5, cy[4];
     int iy = (int)floor(fy);
@@ -74,14 +75,26 @@ static uint8_t *resize(const uint8_t *src, int sw, int sh, int dw, int dh) {
         for (int i = 0; i < 4; i++) {
           int xx = ix - 1 + i;
           xx = xx < 0 ? 0 : xx >= sw ? sw - 1 : xx;
-          for (int c = 0; c < 3; c++) sum[c] += cy[j] * cx[i] * src[((size_t)yy * sw + xx) * 3 + c];
+          for (int c = 0; c < channels; c++) sum[c] += cy[j] * cx[i] * src[((size_t)yy * sw + xx) * channels + c];
         }
       }
-      for (int c = 0; c < 3; c++)
-        dst[((size_t)y * dw + x) * 3 + c] = (uint8_t)(sum[c] < 0 ? 0 : sum[c] > 255 ? 255 : sum[c] + 0.5);
+      for (int c = 0; c < channels; c++)
+        dst[((size_t)y * dw + x) * channels + c] = (uint8_t)(sum[c] < 0 ? 0 : sum[c] > 255 ? 255 : sum[c] + 0.5);
     }
   }
   return dst;
+}
+
+/* The model only sees RGB; transparency is upscaled with bicubic and put back. */
+static uint8_t *add_alpha(const uint8_t *rgb, const uint8_t *alpha, int w, int h, int W, int H) {
+  uint8_t *a = resize(alpha, w, h, W, H, 1);
+  uint8_t *rgba = xmalloc_c((size_t)W * H * 4);
+  for (size_t i = 0; i < (size_t)W * H; i++) {
+    memcpy(rgba + i * 4, rgb + i * 3, 3);
+    rgba[i * 4 + 3] = a[i];
+  }
+  free(a);
+  return rgba;
 }
 
 static int cmp_dst(const void *a, const void *b) { return strcmp(((const Image *)a)->dst, ((const Image *)b)->dst); }
@@ -181,12 +194,18 @@ int main(int argc, char **argv) {
     uint8_t *big = xmalloc_c((size_t)W * H * 3);
     be->upscale(e, im->rgb, im->w, im->h, big);
     if (o.scale != 4) {
-      uint8_t *small = resize(big, W, H, o.scale * im->w, o.scale * im->h);
+      uint8_t *small = resize(big, W, H, o.scale * im->w, o.scale * im->h, 3);
       free(big);
       big = small, W = o.scale * im->w, H = o.scale * im->h;
     }
-    saver_write(&s, fmt_alloc("%s", im->dst), big, W, H);
+    if (im->alpha && !strcmp(path_ext(im->dst), "png")) {   /* JPEG has no alpha */
+      saver_write_rgba(&s, fmt_alloc("%s", im->dst), add_alpha(big, im->alpha, im->w, im->h, W, H), W, H);
+      free(big);
+    } else {
+      saver_write(&s, fmt_alloc("%s", im->dst), big, W, H);
+    }
     free(im->rgb);
+    free(im->alpha);
     if (o.verbose)
       fprintf(stderr, "%d/%d %s -> %s (%dx%d, %.2fs)\n", done, l.n, im->src, im->dst, W, H, now_s() - t0);
   }

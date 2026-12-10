@@ -54,6 +54,8 @@ char *exe_relative(const char *name);               /* `name` next to the runnin
 /* ---- images (RGB24) ---- */
 const char *path_ext(const char *path);             /* "png", "jpg" (also for .jpeg), or NULL */
 uint8_t *load_rgb(const char *path, int *w, int *h);   /* NULL on failure; free() it */
+/* Like load_rgb(), and *alpha gets the w * h alpha channel if the image has any transparency, else NULL. */
+uint8_t *load_rgb_alpha(const char *path, int *w, int *h, uint8_t **alpha);
 
 /* ---- saver: threads that encode or copy output files ---- */
 typedef struct {
@@ -67,6 +69,8 @@ void saver_start(Saver *s, int threads);
 void saver_copy(Saver *s, const char *src, char *dst);
 /* Encode rgb to dst (format from its extension); takes ownership of dst and rgb. */
 void saver_write(Saver *s, char *dst, uint8_t *rgb, int w, int h);
+/* The same for RGBA pixels; dst must be a PNG. */
+void saver_write_rgba(Saver *s, char *dst, uint8_t *rgba, int w, int h);
 void saver_finish(Saver *s);   /* waits for all files; dies if any failed */
 const char *saver_error(void); /* first failure so far, or NULL */
 
