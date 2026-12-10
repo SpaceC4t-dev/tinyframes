@@ -1,80 +1,66 @@
 # tinyesrgan
 
-[Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) 4x upscaling (**RealESRGAN_x4plus** and
-**realesr-animevideov3**) implemented with **OpenGL 4.3 core compute shaders**, fp32 only, no extensions. Weights are the
-official `.pth` files, read without torch.
+[Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) upscaling in plain C with OpenGL 4.3 core compute shaders (fp32,
+no extensions), with a command line in the style of
+[realesrgan-ncnn-vulkan](https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan). No libraries to link: libEGL is
+`dlopen`ed, and no display server is needed.
 
-## Setup
+## Build and run
 
-```sh
-pip install moderngl numpy pillow tqdm   # torch only needed for tests/compare; tqdm only for the tile bar
-./fetch_model.sh                         # weights -> ext/weights; add --ncnn-bin for the comparison binary
-```
-
-Runs headless through EGL (`moderngl.create_standalone_context(backend="egl")`).
-
-## Usage
+Needs a C compiler, make and sh. Fetching the models also needs curl, sha256sum and unzip.
 
 ```sh
-python gl_esrgan.py in.png -o out.png [-m x4plus|animevideov3] [--tile 256 --tile-pad 10] [--no-progress]
-python run_gl_video.py in.mp4 out.mkv [-m animevideov3] [-s 2] [-t SECONDS]   # ffmpeg pipes, audio copied
+./fetch_model.sh        # models -> models/
+make                    # ./tinyesrgan
+make test
+./tinyesrgan -i input.jpg -o output.png
+./tinyesrgan -i input_dir -o output_dir -n realesrgan-x4plus
 ```
 
-```python
-from gl_esrgan import GLESRGAN
-g = GLESRGAN("animevideov3")           # or "x4plus"; tile=0 disables tiling; progress=True shows a tile bar
-big = g(img)                           # uint8 HxWx3 -> uint8 4Hx4Wx3
-raw = g.upscale_bytes(rgb24, h, w)     # tight RGB24 in/out, for ffmpeg rawvideo pipes
+```console
+Usage: tinyesrgan -i infile -o outfile [options]...
+       tinyesrgan -i indir -o outdir [options]...
+
+  -h                   show this help
+  -v                   verbose output
+  -i input-path        input image path (jpg/png) or directory
+  -o output-path       output image path (jpg/png) or directory
+  -s scale             upscale ratio (2, 3, 4. default=4)
+  -t tile-size         tile size (>=32/0=auto, default=0)
+  -m model-path        folder with the models (default=models next to the program)
+  -n model-name        realesr-animevideov3 (default) | realesrgan-x4plus | realesrgan-x4plus-anime |
+                       realesrnet-x4plus
+  -g gpu-id            gpu device to use (default=auto)
+  -j load:proc:save    thread count (default=1:1:2; only the save count has an effect)
+  -f format            output image format in directory mode (png/jpg, default=png)
+```
+
+Differences from realesrgan-ncnn-vulkan: no webp, no TTA (`-x`), one GPU at a time, and the alpha channel is dropped.
+`-s 2` and `-s 3` run the 4x model and downscale the result (bicubic). `realesrnet-x4plus` is not part of the fetched
+release; put `realesrnet-x4plus.bin` in the model folder to use it.
+
+## Layout
+
+```
+src/main.c               command line, load and save threads
+src/gl.c, esrgan.h       the networks
+src/glctx.c, common.c    headless GL context; queue, paths, images (both identical to tinyrife's)
+shaders/                 GLSL, embedded into the build by embed.sh
+tests/                   end-to-end tests and golden images; fake.c tests the command line without a GPU
+third_party/             stb_image, stb_image_write
 ```
 
 ## Implementation
 
-Tensors live in SSBOs in a pack4 layout (`vec4[C/4][H][W]`); conv weights are pre-packed as `mat4`, so each 4-in/4-out
-step is one `mat4 * vec4`. Everything is one generic 3x3 conv shader specialised with `#define`s:
+Tensors live in SSBOs in a pack4 layout (`vec4[C/4][H][W]`); conv weights are pre-packed as `mat4`. Everything is one
+generic 3x3 conv shader specialised with `#define`s: plane offsets make the RRDB dense-block concatenation free,
+residuals and activations are fused into the conv, and the nearest 2x upsample is folded into its input reads.
 
-| feature | used for |
-|---|---|
-| input/output plane offsets | RRDB dense blocks: concatenation is a contiguous plane range, so each conv reads planes `0..16+8k` and writes its 32 channels straight into its slice of one 192-channel buffer. No copies. |
-| fused epilogue `act(conv)*a + b*res1 + res2` | RDB residual (x0.2), RRDB residual (folded into the third RDB's last conv), trunk residual |
-| LeakyReLU / PReLU | x4plus / animevideov3 |
-| nearest 2x input (`UP=2`) | x4plus `conv_up1`/`conv_up2`: upsampling is folded into the conv's input reads |
-| RGBA8 output into the full image | `conv_last` (x4plus); animevideov3's last conv also does PixelShuffle(4) + nearest-4x input residual |
+Large images are processed in tiles. animevideov3 pads tiles by its receptive field radius (18 px), so tiling does not
+change its output. The x4plus models have a larger receptive field, so their tiles differ slightly at the seams.
 
-Tiling: windows have one fixed size (one compiled network per size), the grid is split evenly, and edge windows move
-inward to get extra context instead of shrinking. Images that fit in one window run untiled and match the model exactly.
-Mesa queues every dispatch into one GPU submission and amdgpu kills a submission that runs longer than 2 s, so the
-runtime calls `glFlush` about every 100 GFLOP.
+## Accuracy
 
-## Correctness
-
-`test_gl.py` checks both models against an independent stock-op PyTorch reference (`ref_torch.py`).
-`compare_outputs.py` (Owl photo, downscaled 4x with bicubic to 128x128, then upscaled back):
-
-| model | GL vs torch (max / mean) | GL tiled 64 vs torch | ncnn-vulkan vs torch | PSNR vs original torch / GL / ncnn |
-|---|---|---|---|---|
-| animevideov3 | 1 / 0.0000 | 1 / 0.0000 | 69 / 0.39 | 26.15 / 26.15 / 26.18 dB |
-| x4plus | 1 / 0.0001 | 21 / 0.58 | 106 / 1.19 | 25.22 / 25.22 / 25.30 dB |
-
-GL untiled reproduces the fp32 model. ncnn differs from it (fp16, its own tiling). Tiling is exact for animevideov3 once
-the context is at least its receptive-field radius (18 px). For x4plus the receptive field is larger than any practical
-pad, so tiles differ slightly at the seams, the same as in upstream Real-ESRGAN's tile mode.
-
-## Performance
-
-AMD Renoir iGPU (Radeon Vega 6 CU, Mesa 26.2 radeonsi), `bench_gl.py` (GPU time) / `bench_ncnn.py`
-(realesrgan-ncnn-vulkan 20220424, per-image slope with startup excluded):
-
-| model | input | GL | realesrgan-ncnn-vulkan |
-|---|---|---|---|
-| animevideov3 | 320x180 | **78 ms** | 171 ms |
-| animevideov3 | 640x360 | **315-380 ms** | 652 ms |
-| animevideov3 | 640x480 | **515 ms** | 931 ms |
-| animevideov3 | 1280x720 | **1.29 s** | 2.68 s |
-| x4plus | 64x64 | **206 ms** | 526 ms |
-| x4plus | 128x128 | **732 ms** | 1.71 s |
-| x4plus | 256x256 | **2.91 s** | 6.56 s |
-| x4plus | 640x480 (6 tiles) | **18.6 s** | 28.7 s |
-
-The 64->64 convs run at ~0.85 TFLOP/s, about 75% of the iGPU's fp32 peak (1.15 TFLOP/s). End-to-end time (upload +
-upscale + download) is within 1-2% of GPU time. `run_gl_video.py` on the 640x480 One Piece demo clip with animevideov3
-runs at 1.86 fps, including SVT-AV1 encoding at 2560x1920.
+Weights are the fp16 ncnn files, computed in fp32. Against the PyTorch models with the official `.pth` weights (through
+the earlier Python implementation, which matched PyTorch within 1 level) the output differs by at most 1 uint8 level for
+animevideov3 and 2 for x4plus on the test images.

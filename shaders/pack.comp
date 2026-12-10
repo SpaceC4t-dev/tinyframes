@@ -1,0 +1,15 @@
+// RGBA8 (N pixels) -> tight RGB24. Each thread packs 4 pixels into 3 uints (no byte-write races). Dispatched as rows of
+// 1024 workgroups, because only 65535 per dimension are guaranteed.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Src { uint src[]; };
+layout(std430, binding = 3) writeonly buffer Dst { uint dst[]; };
+void main() {
+  int t = int(gl_GlobalInvocationID.y * 65536u + gl_GlobalInvocationID.x), p0 = t * 4;
+  if (p0 >= N) return;
+  uint b[12];
+  for (int k = 0; k < 4; k++) {
+    uint v = p0 + k < N ? src[p0 + k] : 0u;
+    b[3 * k] = v & 0xffu; b[3 * k + 1] = (v >> 8) & 0xffu; b[3 * k + 2] = (v >> 16) & 0xffu;
+  }
+  for (int j = 0; j < 3; j++) dst[t * 3 + j] = b[4 * j] | (b[4 * j + 1] << 8) | (b[4 * j + 2] << 16) | (b[4 * j + 3] << 24);
+}

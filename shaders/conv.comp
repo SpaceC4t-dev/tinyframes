@@ -1,0 +1,90 @@
+// 3x3 conv, stride 1, zero padding, optional nearest 2x upsample of the input (UP=2), fused epilogue:
+//   r = act(conv(x) + b) * AS  [+ R1S * res1]  [+ res2]
+// OUT 0: vec4 planes at plane offset OCO.  OUT 1: RGBA8 (first 3 channels).  OUT 2: PixelShuffle(4) of 48 channels plus
+// nearest 4x of the input image (SRVGGNetCompact tail), RGBA8.  RGBA8 outputs go to a full-size image at `dst_off`,
+// clipped to the tile's valid region `valid` (x0, y0, x1, y1 in tile output pixels).
+// Tensors are SSBOs of vec4, index ((c4 * H + y) * W + x), 4 channels per vec4.
+layout(local_size_x = LX, local_size_y = LY, local_size_z = 1) in;
+layout(std430, binding = 0) readonly buffer In  { vec4 inp[]; };
+layout(std430, binding = 1) readonly buffer Wt  { mat4 wt[]; };    // [oc4][ic4][9], column i = input ch i
+layout(std430, binding = 2) readonly buffer Bs  { vec4 bias[]; };  // [oc4]
+#if OUT == 0
+layout(std430, binding = 3) writeonly buffer Out { vec4 outp[]; };
+#else
+layout(std430, binding = 3) writeonly buffer Out { uint outp[]; };
+uniform ivec2 dst_off; uniform ivec4 valid; uniform int dst_w;
+#endif
+#if R1
+layout(std430, binding = 4) readonly buffer Res1 { vec4 res1[]; };
+#endif
+#if R2
+layout(std430, binding = 5) readonly buffer Res2 { vec4 res2[]; };
+#endif
+#if ACT == 2
+layout(std430, binding = 6) readonly buffer Slope { vec4 slope[]; };
+#endif
+#if OUT == 2
+layout(std430, binding = 7) readonly buffer Img { vec4 img[]; };
+#endif
+const int HP = HI / UP, WP = WI / UP;   // physical input size
+
+void main() {
+  int ox0 = int(gl_GlobalInvocationID.x) * PX;
+  int oy = int(gl_GlobalInvocationID.y);
+  int og0 = int(gl_WorkGroupID.z) * OT;          // workgroup-uniform -> scalar weight loads
+  if (oy >= HI || ox0 >= WI) return;
+  vec4 acc[OT][PX];
+  for (int t = 0; t < OT; t++) for (int p = 0; p < PX; p++) acc[t][p] = bias[og0 + t];
+  for (int ic = 0; ic < IC4; ic++) {
+    for (int ky = 0; ky < 3; ky++) {
+      int iy = oy - 1 + ky;
+      if (iy < 0 || iy >= HI) continue;
+      int rowbase = ((ICO + ic) * HP + iy / UP) * WP;
+      for (int kx = 0; kx < 3; kx++) {
+        vec4 v[PX];
+        for (int p = 0; p < PX; p++) {
+          int ix = ox0 + p - 1 + kx;
+          v[p] = (ix >= 0 && ix < WI) ? inp[rowbase + ix / UP] : vec4(0.0);
+        }
+        for (int t = 0; t < OT; t++) {
+          mat4 w = wt[((og0 + t) * IC4 + ic) * 9 + ky * 3 + kx];
+          for (int p = 0; p < PX; p++) acc[t][p] += w * v[p];
+        }
+      }
+    }
+  }
+  for (int p = 0; p < PX; p++) {
+    int ox = ox0 + p;
+    if (ox >= WI) break;
+    for (int t = 0; t < OT; t++) {
+      vec4 r = acc[t][p];
+#if ACT == 1
+      r = max(r, 0.2 * r);
+#elif ACT == 2
+      r = max(r, 0.0) + slope[og0 + t] * min(r, 0.0);
+#endif
+      r *= AS;
+#if R1
+      r += R1S * res1[((R1O + og0 + t) * HI + oy) * WI + ox];
+#endif
+#if R2
+      r += res2[((R2O + og0 + t) * HI + oy) * WI + ox];
+#endif
+      acc[t][p] = r;
+    }
+#if OUT == 0
+    for (int t = 0; t < OT; t++) outp[((OCO + og0 + t) * HI + oy) * WI + ox] = acc[t][p];
+#elif OUT == 1
+    if (ox >= valid.x && ox < valid.z && oy >= valid.y && oy < valid.w)
+      outp[(dst_off.y + oy) * dst_w + dst_off.x + ox] = packUnorm4x8(vec4(acc[0][p].rgb, 1.0));
+#else
+    vec3 base = img[oy * WI + ox].rgb;
+    for (int s = 0; s < 16; s++) {
+      int X = ox * 4 + (s & 3), Y = oy * 4 + (s >> 2);
+      if (X < valid.x || X >= valid.z || Y < valid.y || Y >= valid.w) continue;
+      vec3 c = vec3(acc[s >> 2][p][s & 3], acc[4 + (s >> 2)][p][s & 3], acc[8 + (s >> 2)][p][s & 3]) + base;
+      outp[(dst_off.y + Y) * dst_w + dst_off.x + X] = packUnorm4x8(vec4(c, 1.0));
+    }
+#endif
+  }
+}
