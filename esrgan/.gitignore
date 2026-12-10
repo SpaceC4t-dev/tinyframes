@@ -1,0 +1,7 @@
+build/
+/tinyesrgan
+models/
+ext/
+inputs/
+outputs/
+*.o
