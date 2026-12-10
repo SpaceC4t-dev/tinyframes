@@ -1,4 +1,4 @@
-/* Helpers shared by tinyrife and tinyesrgan (this file and common.c are identical in both): errors, a bounded queue,
+/* Helpers shared by tinyrife and tinyesrgan (common.c): errors, a bounded queue,
  * paths, image files, and a pool of threads that writes results. */
 #ifndef COMMON_H
 #define COMMON_H

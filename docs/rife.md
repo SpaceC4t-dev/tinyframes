@@ -11,14 +11,11 @@ small API (`src/rife.h`):
 Both are hardcoded to this one network and match the PyTorch reference within 1 uint8 level. The command line follows
 rife-ncnn-vulkan.
 
-## Build and run
+## Usage
 
-Needs a C compiler, make and sh. Fetching the model also needs curl and sha256sum.
+Build as described in the [top-level README](../README.md).
 
 ```sh
-./fetch_model.sh        # model -> models/
-make                    # ./tinyrife
-make test
 ./tinyrife -0 0.png -1 1.png -o 01.png
 ./tinyrife -i input_frames -o output_frames
 ```
@@ -44,30 +41,6 @@ Usage: tinyrife -0 infile -1 infile1 -o outfile [options]...
 
 Differences from rife-ncnn-vulkan: only the v4.6 model, no webp, no TTA or UHD modes (`-x`, `-z`, `-u`), one device at
 a time. With `-g` unset the GPU is used, falling back to the CPU.
-
-## Layout
-
-```
-src/main.c               command line, load and save threads
-src/rife.h               the interface both backends implement
-src/gl.c                 GL backend          shaders/   its GLSL, embedded into the build by embed.sh
-src/cpu.c                CPU backend         (net_forward() is the whole pipeline: read it first)
-src/glctx.c, common.c    headless GL context; queue, paths, images (both identical to tinyesrgan's)
-tests/                   kernel unit tests, end-to-end tests, golden images
-third_party/             stb_image, stb_image_write
-```
-
-## Tests
-
-```sh
-make test       # needs the model for the end-to-end part; GPU cases are skipped without OpenGL 4.3
-make sanitize   # the same suite under AddressSanitizer + UBSan
-make lint       # warnings as errors
-```
-
-- `tests/test_kernels.c` checks the CPU kernels against naive references (no model needed).
-- `tests/run.sh` checks both backends against golden images (tolerance 1 uint8 level) and each other, and the command
-  line against a fake backend (`tests/fake.c`), without a model or GPU.
 
 ## Implementation
 

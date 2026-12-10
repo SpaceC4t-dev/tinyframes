@@ -5,14 +5,11 @@ no extensions), with a command line in the style of
 [realesrgan-ncnn-vulkan](https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan). No libraries to link: libEGL is
 `dlopen`ed, and no display server is needed.
 
-## Build and run
+## Usage
 
-Needs a C compiler, make and sh. Fetching the models also needs curl, sha256sum and unzip.
+Build as described in the [top-level README](../README.md).
 
 ```sh
-./fetch_model.sh        # models -> models/
-make                    # ./tinyesrgan
-make test
 ./tinyesrgan -i input.jpg -o output.png
 ./tinyesrgan -i input_dir -o output_dir -n realesrgan-x4plus
 ```
@@ -38,17 +35,6 @@ Usage: tinyesrgan -i infile -o outfile [options]...
 Differences from realesrgan-ncnn-vulkan: no webp, no TTA (`-x`), one GPU at a time, and the alpha channel is dropped.
 `-s 2` and `-s 3` run the 4x model and downscale the result (bicubic). `realesrnet-x4plus` is not part of the fetched
 release; put `realesrnet-x4plus.bin` in the model folder to use it.
-
-## Layout
-
-```
-src/main.c               command line, load and save threads
-src/gl.c, esrgan.h       the networks
-src/glctx.c, common.c    headless GL context; queue, paths, images (both identical to tinyrife's)
-shaders/                 GLSL, embedded into the build by embed.sh
-tests/                   end-to-end tests and golden images; fake.c tests the command line without a GPU
-third_party/             stb_image, stb_image_write
-```
 
 ## Implementation
 

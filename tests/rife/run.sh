@@ -1,12 +1,13 @@
 #!/bin/sh
-# End-to-end checks of the command line tool. Run by `make test`. The part that needs the model (./fetch_model.sh) is
+# End-to-end checks of the command line tool. Run by `make test`. The part that needs the model (./fetch_models.sh) is
 # skipped without it.
 #
 # The golden images matched the PyTorch RIFE v4.6 reference within 1 uint8 level, which is also the tolerance here: the
 # CPU Winograd tile choice depends on cache sizes and GL drivers differ in the last bit.
-cd "$(dirname "$0")/.." || exit 2
-B=${BUILD:-build}
+cd "$(dirname "$0")/../.." || exit 2
+B=${BUILD:-build/rife}
 BIN=${BIN:-./tinyrife}
+PNGDIFF=${PNGDIFF:-build/pngdiff}
 TO=; command -v timeout >/dev/null 2>&1 && TO="timeout 60"   # a hung pipeline must fail a test, not stall the suite
 MODEL=${MODEL:-models/rife-v4.6}
 T=$(mktemp -d)
@@ -17,7 +18,7 @@ bad() { echo "FAIL  $1${2:+ -- $2}"; fail=$((fail + 1)); }
 skp() { echo "SKIP  $1 ($2)"; skip=$((skip + 1)); }
 summary() { echo; echo "end-to-end: $pass passed, $fail failed, $skip skipped"; [ "$fail" -eq 0 ]; }
 
-for f in $BIN $B/fake $B/pngdiff; do [ -x "$f" ] || { echo "missing $f: run make first"; exit 2; }; done
+for f in $BIN $B/fake $PNGDIFF; do [ -x "$f" ] || { echo "missing $f: run make first"; exit 2; }; done
 
 same() { cmp -s "$1" "$2"; }
 check() { d=$1; shift; if "$@" >"$T/log" 2>&1; then ok "$d"; else bad "$d" "$(tail -1 "$T/log")"; fi; }
@@ -28,7 +29,7 @@ rejects() { # description, expected message, command...
 count() { ls "$1" | wc -l; }
 
 # ---- directory mode with the fake backend: no GPU, no model ----
-S="$T/seq"; mkdir "$S"; cp data/tiny0.png "$S/a.png"; cp data/tiny1.png "$S/b.png"; cp data/tiny0.png "$S/c.png"
+S="$T/seq"; mkdir "$S"; cp tests/data/tiny0.png "$S/a.png"; cp tests/data/tiny1.png "$S/b.png"; cp tests/data/tiny0.png "$S/c.png"
 for j in 1 3 1:2:16; do
   rm -rf "$T/o"
   check "dir -j $j" $TO $B/fake -j $j -i "$S" -o "$T/o"
@@ -37,7 +38,7 @@ for j in 1 3 1:2:16; do
     && ok "dir -j $j: 3 -> 6 frames, inputs copied byte for byte" || bad "dir -j $j: layout" "$(ls "$T/o")"
 done
 $B/fake -0 "$S/a.png" -1 "$S/b.png" -o "$T/mid.png" >/dev/null 2>&1
-check "dir: in-between frame equals pair mode" $B/pngdiff "$T/mid.png" "$T/o/00000002.png" 0
+check "dir: in-between frame equals pair mode" $PNGDIFF "$T/mid.png" "$T/o/00000002.png" 0
 check "dir -n 9" $TO $B/fake -n 9 -i "$S" -o "$T/o9"
 [ "$(count "$T/o9")" = 9 ] && ok "dir -n 9 writes 9 frames" || bad "dir -n 9 count" "$(count "$T/o9")"
 check "dir -n 1 (fewer than inputs)" $TO $B/fake -n 1 -i "$S" -o "$T/o1"
@@ -51,9 +52,9 @@ rejects "dir refuses input == output"       "same"                  $B/fake -i "
 rejects "dir refuses input == output (alias)" "same"                $B/fake -i "$S" -o "$S/../seq/."
 [ "$(cat "$S"/*.png | cksum)" = "$before" ] && ok "inputs untouched afterwards" || bad "inputs were modified"
 
-mkdir "$T/one"; cp data/tiny0.png "$T/one/a.png"
-mkdir "$T/mismatch"; cp data/tiny0.png "$T/mismatch/a.png"; cp data/frame0.png "$T/mismatch/b.png"
-mkdir "$T/corrupt"; cp data/tiny0.png "$T/corrupt/a.png"; head -c 100 data/tiny1.png > "$T/corrupt/b.png"
+mkdir "$T/one"; cp tests/data/tiny0.png "$T/one/a.png"
+mkdir "$T/mismatch"; cp tests/data/tiny0.png "$T/mismatch/a.png"; cp tests/data/frame0.png "$T/mismatch/b.png"
+mkdir "$T/corrupt"; cp tests/data/tiny0.png "$T/corrupt/a.png"; head -c 100 tests/data/tiny1.png > "$T/corrupt/b.png"
 : > "$T/afile"
 rejects "dir rejects a single frame"        "need at least 2"       $B/fake -i "$T/one" -o "$T/e1"
 rejects "dir rejects a size mismatch"       "size mismatch"         $B/fake -i "$T/mismatch" -o "$T/e2"
@@ -61,14 +62,14 @@ rejects "dir rejects a corrupt PNG"         "cannot read"           $B/fake -i "
 rejects "dir rejects a missing input dir"   "cannot open directory" $B/fake -i "$T/nonexistent" -o "$T/e4"
 rejects "dir rejects output path = a file"  "not a directory"       $B/fake -i "$S" -o "$T/afile"
 rejects "rejects -j 0"                      "bad value"             $B/fake -j 0 -i "$S" -o "$T/e5"
-rejects "rejects -s 2"                      "bad value"             $B/fake -s 2 -0 data/tiny0.png -1 data/tiny1.png -o "$T/e.png"
+rejects "rejects -s 2"                      "bad value"             $B/fake -s 2 -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/e.png"
 rejects "rejects unknown options"           "bad argument"          $B/fake -q 1
 rejects "rejects no arguments"              "Usage"                 $B/fake
-rejects "rejects mismatched frame sizes"    "frame sizes differ"    $B/fake -0 data/tiny0.png -1 data/frame1.png -o "$T/e.png"
-rejects "rejects a missing GPU id"          "no such GPU"           $B/fake -g 7 -0 data/tiny0.png -1 data/tiny1.png -o "$T/e.png"
+rejects "rejects mismatched frame sizes"    "frame sizes differ"    $B/fake -0 tests/data/tiny0.png -1 tests/data/frame1.png -o "$T/e.png"
+rejects "rejects a missing GPU id"          "no such GPU"           $B/fake -g 7 -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/e.png"
 check "-h exits 0" $BIN -h
 
-[ -f "$MODEL/flownet.bin" ] || { skp "model tests" "no model at $MODEL: run ./fetch_model.sh"; summary; exit; }
+[ -f "$MODEL/flownet.bin" ] || { skp "model tests" "no model at $MODEL: run ./fetch_models.sh"; summary; exit; }
 
 # ---- real backends ----
 for m in trunc trail zeros; do mkdir "$T/m_$m"; done
@@ -80,24 +81,24 @@ backend() { # name, -g value
   n=$1; g=$2
   for c in "frames 0.5 frame0 frame1" "odd 0.3 odd0 odd1" "tiny 0.5 tiny0 tiny1"; do
     set -- $c
-    if $BIN -g $g -m "$MODEL" -s $2 -0 data/$3.png -1 data/$4.png -o "$T/${n}_$1.png" >"$T/log" 2>&1; then
-      check "$n $1 matches golden" $B/pngdiff "$T/${n}_$1.png" "tests/golden/${n}_$1.png" 1
+    if $BIN -g $g -m "$MODEL" -s $2 -0 tests/data/$3.png -1 tests/data/$4.png -o "$T/${n}_$1.png" >"$T/log" 2>&1; then
+      check "$n $1 matches golden" $PNGDIFF "$T/${n}_$1.png" "tests/rife/golden/${n}_$1.png" 1
     else bad "$n $1" "$(tail -1 "$T/log")"; fi
   done
-  S4="$T/seq_$n"; mkdir "$S4"; cp data/frame0.png "$S4/a.png"; cp data/frame1.png "$S4/b.png"
+  S4="$T/seq_$n"; mkdir "$S4"; cp tests/data/frame0.png "$S4/a.png"; cp tests/data/frame1.png "$S4/b.png"
   check "$n directory mode" $BIN -g $g -m "$MODEL" -i "$S4" -o "$T/o_$n"
-  check "$n directory mode equals pair mode" $B/pngdiff "$T/${n}_frames.png" "$T/o_$n/00000002.png" 0
-  rejects "$n rejects a truncated model"   "truncated"                $BIN -g $g -m "$T/m_trunc" -0 data/tiny0.png -1 data/tiny1.png -o "$T/r.png"
-  rejects "$n rejects trailing model data" "unexpected trailing data" $BIN -g $g -m "$T/m_trail" -0 data/tiny0.png -1 data/tiny1.png -o "$T/r.png"
-  rejects "$n rejects an all-zero model"   "flownet.bin"              $BIN -g $g -m "$T/m_zeros" -0 data/tiny0.png -1 data/tiny1.png -o "$T/r.png"
-  rejects "$n rejects a missing model"     "cannot open"              $BIN -g $g -m "$T/nonexistent" -0 data/tiny0.png -1 data/tiny1.png -o "$T/r.png"
+  check "$n directory mode equals pair mode" $PNGDIFF "$T/${n}_frames.png" "$T/o_$n/00000002.png" 0
+  rejects "$n rejects a truncated model"   "truncated"                $BIN -g $g -m "$T/m_trunc" -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/r.png"
+  rejects "$n rejects trailing model data" "unexpected trailing data" $BIN -g $g -m "$T/m_trail" -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/r.png"
+  rejects "$n rejects an all-zero model"   "flownet.bin"              $BIN -g $g -m "$T/m_zeros" -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/r.png"
+  rejects "$n rejects a missing model"     "cannot open"              $BIN -g $g -m "$T/nonexistent" -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/r.png"
 }
 
 backend cpu -1
 # GPU: skip (not fail) on machines without a GL 4.3 device
-if $BIN -g 0 -m "$MODEL" -0 data/tiny0.png -1 data/tiny1.png -o "$T/probe.png" >"$T/log" 2>&1 || ! grep -q "^GPU 0:" "$T/log"; then
+if $BIN -g 0 -m "$MODEL" -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/probe.png" >"$T/log" 2>&1 || ! grep -q "^GPU 0:" "$T/log"; then
   backend gl 0
-  check "cpu and gl agree" $B/pngdiff "$T/cpu_frames.png" "$T/gl_frames.png" 1
+  check "cpu and gl agree" $PNGDIFF "$T/cpu_frames.png" "$T/gl_frames.png" 1
 else skp "gl" "$(tail -1 "$T/log")"; fi
 
 summary

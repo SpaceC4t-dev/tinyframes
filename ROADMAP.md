@@ -1,12 +1,14 @@
 # Roadmap
 
+## tinyrife
+
 Current state: the OpenGL 4.3 / fp32 port matches the PyTorch reference within 1 uint8 level and is GPU-bound end to end
 (1080p: 250 ms GPU, 254 ms streaming end to end on an AMD Renoir iGPU; 1.4-1.7x faster than rife-ncnn-vulkan at 540p+).
 Main convs run at 74-80% of fp32 peak, so the remaining work is mostly features, polish and portability.
 
 Priority order:
 
-## 1. Scene-cut detection (quality, small)
+### 1. Scene-cut detection (quality, small)
 
 On hard cuts RIFE produces a morph / cross-fade (e.g. a colour change plus text appearing between two frames).
 Practical-RIFE compares the two frames at low resolution (SSIM threshold) and duplicates a frame instead of interpolating.
@@ -15,7 +17,7 @@ Practical-RIFE compares the two frames at low resolution (SSIM threshold) and du
 - Expose in directory mode (`--scene-thresh`, off = always interpolate).
 - ~30 lines.
 
-## 2. `scale` option for 4K / large motion (speed + quality, small)
+### 2. `scale` option for 4K / large motion (speed + quality, small)
 
 Practical-RIFE's `scale` runs the whole flow network at reduced resolution (0.5 is standard for 4K); only the final warp
 happens at full resolution.
@@ -24,7 +26,7 @@ happens at full resolution.
 - 4K on this iGPU: ~1 s/frame at scale 1 vs ~0.25-0.3 s at scale 0.5 (estimate). Also more robust to very large motion.
 - Expose as `-u` (UHD mode), as in rife-ncnn-vulkan.
 
-## 3. Shader tuning (speed, medium)
+### 3. Shader tuning (speed, medium)
 
 Expected total: roughly 111 -> 100 ms at 720p.
 
@@ -40,20 +42,37 @@ Method: `./tinyrife -v -b N ...` for GPU time per stage, convert to % of peak
 VGPRs / waves / spills / instruction mix. Lock clocks
 (`echo high > /sys/class/drm/card1/device/power_dpm_force_performance_level`) for stable numbers.
 
-## 4. Portability (medium)
+### 4. Portability (medium)
 
 GL 4.3 core + fp32 was chosen for compatibility but has only been verified on one AMD GPU.
 
 - Run `make test` and `./tinyrife -b 10` on Intel and NVIDIA (Linux and Windows).
 - OpenGL ES 3.1 variant (same GLSL plus precision qualifiers) for Raspberry Pi 5 / Android.
 
-## 5. Newer RIFE models (larger)
+### 5. Newer RIFE models (larger)
 
 RIFE 4.7-4.26 add a small feature encoder and wider blocks; noticeably better on hard motion than 4.6.
 
 - Same layer types (3x3 conv, LeakyReLU, deconv + PixelShuffle, warp), so the shaders mostly carry over.
 - Needs a weight loader for those models and an updated reference.
 
-## 6. Integration (larger)
+### 6. Integration (larger)
 
 - VapourSynth plugin or ffmpeg filter on top of `rife.h`.
+
+## tinyesrgan
+
+### 1. Speed of x4plus (medium)
+- The upsampling tail (conv_up2, conv_hr, conv_last at 4x resolution, 64 channels) writes a lot of memory; fuse conv_hr
+  and conv_last per output tile through shared memory.
+- Dense-block convs (32 output channels) only get 2 workgroups along z; try OT=8 for those shapes.
+
+### 2. Long dispatches (small)
+Each GPU submission must finish within the kernel job timeout (amdgpu: 2 s). Work is flushed every 100 GFLOP, but a
+single conv over a very large tile can still exceed it. Split such dispatches into row bands.
+
+### 3. Features (small)
+Alpha channel; RealESRGAN_x2plus; realesr-general-x4v3.
+
+### 4. Portability (medium)
+Verified on one AMD GPU only. Run `make test` on Intel and NVIDIA.

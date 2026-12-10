@@ -1,5 +1,5 @@
 /* Unit tests for the CPU kernels in src/cpu.c against naive references. No model or image files needed. */
-#include "../src/cpu.c"
+#include "../../src/rife/cpu.c"
 
 static int g_checks = 0, g_fail = 0;
 #define CHECK(cond, ...)                                                                                              \

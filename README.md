@@ -1,0 +1,41 @@
+# tinysr
+
+Small, portable spatial and temporal super-resolution in plain C:
+
+- **tinyrife**: frame interpolation with RIFE v4.6, on the GPU or CPU. [Details](docs/rife.md)
+- **tinyesrgan**: image upscaling with Real-ESRGAN, on the GPU. [Details](docs/esrgan.md)
+
+The command lines follow [rife-ncnn-vulkan](https://github.com/nihui/rife-ncnn-vulkan) and
+[realesrgan-ncnn-vulkan](https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan). The GPU code is OpenGL 4.3 compute
+shaders; libEGL is `dlopen`ed and no display server is needed.
+
+## Build and run
+
+Needs a C compiler, make and sh. Fetching the models also needs curl, sha256sum and unzip.
+
+```sh
+./fetch_models.sh       # models -> models/ (or: ./fetch_models.sh rife|esrgan)
+make                    # ./tinyrife ./tinyesrgan
+make test
+
+./tinyrife -i input_frames -o output_frames
+./tinyesrgan -i input.jpg -o output.png
+```
+
+## Layout
+
+```
+src/common/     headless GL context, queue, paths, images, shader embedding
+src/rife/       command line, GL and CPU backends, shaders
+src/esrgan/     command line, GL backend, shaders
+tests/          per-program tests and golden images; shared test images
+third_party/    stb_image, stb_image_write
+```
+
+## Tests
+
+```sh
+make test       # or test-rife, test-esrgan; model and GPU cases are skipped when unavailable
+make sanitize   # the same under AddressSanitizer + UBSan
+make lint       # warnings as errors
+```

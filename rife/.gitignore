@@ -1,7 +1,0 @@
-build/
-/tinyrife
-models/
-inputs/
-outputs/
-*.o
-*.bak

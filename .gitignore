@@ -1,7 +1,8 @@
 build/
+/tinyrife
 /tinyesrgan
 models/
-ext/
 inputs/
 outputs/
 *.o
+*.bak
