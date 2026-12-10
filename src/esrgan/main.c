@@ -1,4 +1,4 @@
-/* tinyesrgan: command line in the style of realesrgan-ncnn-vulkan. */
+/* tinysr: command line in the style of realesrgan-ncnn-vulkan. */
 #include <math.h>
 
 #include "common.h"
@@ -7,8 +7,8 @@
 #define AHEAD 2   /* images decoded ahead of the upscaling */
 
 static const char USAGE[] =
-    "Usage: tinyesrgan -i infile -o outfile [options]...\n"
-    "       tinyesrgan -i indir -o outdir [options]...\n\n"
+    "Usage: tinysr -i infile -o outfile [options]...\n"
+    "       tinysr -i indir -o outdir [options]...\n\n"
     "  -h                   show this help\n"
     "  -v                   verbose output\n"
     "  -i input-path        input image path (jpg/png) or directory\n"
@@ -18,13 +18,13 @@ static const char USAGE[] =
     "  -m model-path        folder with the models (default=models next to the program)\n"
     "  -n model-name        realesr-animevideov3 (default) | realesrgan-x4plus | realesrgan-x4plus-anime |\n"
     "                       realesrnet-x4plus\n"
-    "  -g gpu-id            gpu device to use (default=auto)\n"
+    "  -g gpu-id            gpu device to use (-1=cpu, default=auto)\n"
     "  -j load:proc:save    thread count (default=1:1:2; only the save count has an effect)\n"
     "  -f format            output image format in directory mode (png/jpg, default=png)\n";
 
 typedef struct {
   const char *in, *out, *model_dir, *model, *format;
-  int scale, tile, gpu, save_threads, verbose;
+  int scale, tile, gpu, auto_gpu, save_threads, verbose;
 } Options;
 
 typedef struct {
@@ -115,8 +115,23 @@ static Image *plan(const Options *o, int *count) {
   return v;
 }
 
+static const EsrganBackend *open_backend(const Options *o) {
+  if (!o->auto_gpu && o->gpu < 0) {
+    const char *err = esrgan_cpu.init(-1);
+    if (err) die("%s", err);
+    return &esrgan_cpu;
+  }
+  const char *err = esrgan_gl.init(o->auto_gpu ? -1 : o->gpu);
+  if (!err) return &esrgan_gl;
+  if (!o->auto_gpu) die("GPU %d: %s", o->gpu, err);
+  fprintf(stderr, "no usable GPU (%s), using the CPU\n", err);
+  err = esrgan_cpu.init(-1);
+  if (err) die("%s", err);
+  return &esrgan_cpu;
+}
+
 int main(int argc, char **argv) {
-  Options o = {.model = "realesr-animevideov3", .format = "png", .scale = 4, .gpu = -1, .save_threads = 2};
+  Options o = {.model = "realesr-animevideov3", .format = "png", .scale = 4, .auto_gpu = 1, .save_threads = 2};
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
     if (!strcmp(a, "-h")) { fputs(USAGE, stdout); return 0; }
@@ -131,7 +146,7 @@ int main(int argc, char **argv) {
       case 'n': o.model = v; break;
       case 's': ok = parse_int(v, &o.scale) && o.scale >= 2 && o.scale <= 4; break;
       case 't': ok = parse_int(v, &o.tile) && (o.tile == 0 || o.tile >= 32); break;
-      case 'g': ok = parse_int(v, &o.gpu) && o.gpu >= 0; break;
+      case 'g': ok = parse_int(v, &o.gpu) && o.gpu >= -1; o.auto_gpu = 0; break;
       case 'j': ok = (o.save_threads = parse_jobs(v)) > 0; break;
       case 'f': o.format = v; ok = !strcmp(v, "png") || !strcmp(v, "jpg"); break;
     }
@@ -141,11 +156,10 @@ int main(int argc, char **argv) {
 
   Loader l;
   l.images = plan(&o, &l.n);
-  const char *err = esrgan_init(o.gpu);
-  if (err) die("no usable GPU: %s", err);
+  const EsrganBackend *be = open_backend(&o);
   char *default_models = exe_relative("models");
-  Esrgan *e = esrgan_new(o.model_dir ? o.model_dir : default_models, o.model, o.tile);
-  if (o.verbose) fprintf(stderr, "device: %s\n", esrgan_device(e));
+  Esrgan *e = be->create(o.model_dir ? o.model_dir : default_models, o.model, o.tile);
+  if (o.verbose) fprintf(stderr, "device: %s\n", be->device(e));
 
   q_init(&l.q, AHEAD);
   pthread_t loader;
@@ -165,7 +179,7 @@ int main(int argc, char **argv) {
     double t0 = now_s();
     int W = 4 * im->w, H = 4 * im->h;
     uint8_t *big = xmalloc_c((size_t)W * H * 3);
-    esrgan_upscale(e, im->rgb, im->w, im->h, big);
+    be->upscale(e, im->rgb, im->w, im->h, big);
     if (o.scale != 4) {
       uint8_t *small = resize(big, W, H, o.scale * im->w, o.scale * im->h);
       free(big);
@@ -180,7 +194,7 @@ int main(int argc, char **argv) {
   saver_finish(&s);
 
   q_destroy(&l.q);
-  esrgan_free(e);
+  be->destroy(e);
   for (int i = 0; i < l.n; i++) free(l.images[i].src), free(l.images[i].dst);
   free(l.images);
   free(default_models);

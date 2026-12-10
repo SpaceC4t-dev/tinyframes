@@ -60,7 +60,7 @@ RIFE 4.7-4.26 add a small feature encoder and wider blocks; noticeably better on
 
 - VapourSynth plugin or ffmpeg filter on top of `rife.h`.
 
-## tinyesrgan
+## tinysr
 
 ### 1. Speed of x4plus (medium)
 - The upsampling tail (conv_up2, conv_hr, conv_last at 4x resolution, 64 channels) writes a lot of memory; fuse conv_hr

@@ -1,12 +1,12 @@
 #!/bin/sh
-# End-to-end checks of the command line tool. Run by `make test`. The part that needs the models (./fetch_models.sh) and a
-# GPU is skipped without them.
+# End-to-end checks of the command line tool. Run by `make test`. The part that needs the models (./fetch_models.sh) is
+# skipped without them, and the GPU cases without a GPU.
 #
 # The golden images were produced by this implementation after checking it against the PyTorch Real-ESRGAN models
 # (within 2 uint8 levels); the tolerance of 1 here covers differences between GL drivers.
 cd "$(dirname "$0")/../.." || exit 2
 B=${BUILD:-build/esrgan}
-BIN=${BIN:-./tinyesrgan}
+BIN=${BIN:-./tinysr}
 PNGDIFF=${PNGDIFF:-build/pngdiff}
 TO=; command -v timeout >/dev/null 2>&1 && TO="timeout 120"
 MODELS=${MODELS:-models}
@@ -56,29 +56,35 @@ rejects "rejects a missing GPU id"     "no such GPU"     $B/fake -g 7 -i tests/d
 check "-h exits 0" $BIN -h
 
 [ -f "$MODELS/realesr-animevideov3-x4.bin" ] || { skp "model tests" "no models in $MODELS: run ./fetch_models.sh"; summary; exit; }
-if ! $BIN -m "$MODELS" -i tests/data/tiny0.png -o "$T/probe.png" >"$T/log" 2>&1 && grep -q "^no usable GPU" "$T/log"; then
-  skp "model tests" "$(tail -1 "$T/log")"; summary; exit
-fi
-
 # ---- real models ----
-for n in realesr-animevideov3 realesrgan-x4plus realesrgan-x4plus-anime; do
-  if $TO $BIN -m "$MODELS" -n $n -i tests/data/tiny0.png -o "$T/$n.png" >"$T/log" 2>&1; then
-    check "$n matches golden" $PNGDIFF "$T/$n.png" tests/esrgan/golden/$n.png 1
-  else bad "$n" "$(tail -1 "$T/log")"; fi
-done
-# animevideov3 pads tiles by its receptive field radius, so tiling must not change the result
-$BIN -m "$MODELS" -i tests/data/frame0.png -o "$T/whole.png" >/dev/null 2>&1
-$BIN -m "$MODELS" -t 64 -i tests/data/frame0.png -o "$T/tiled.png" >/dev/null 2>&1
-check "tiled equals untiled" $PNGDIFF "$T/whole.png" "$T/tiled.png" 1
-check "directory with changing image sizes" $BIN -m "$MODELS" -i "$S" -o "$T/real"
-check "size change does not affect results" $PNGDIFF "$T/real/x.png" "$T/realesr-animevideov3.png" 0
-
 mkdir "$T/m_trunc" "$T/m_trail"
 head -c 100000 "$MODELS/realesr-animevideov3-x4.bin" > "$T/m_trunc/realesr-animevideov3-x4.bin"
 { cat "$MODELS/realesr-animevideov3-x4.bin"; echo x; } > "$T/m_trail/realesr-animevideov3-x4.bin"
-rejects "rejects a truncated model"    "truncated"                $BIN -m "$T/m_trunc" -i tests/data/tiny0.png -o "$T/r.png"
-rejects "rejects trailing model data"  "unexpected trailing data" $BIN -m "$T/m_trail" -i tests/data/tiny0.png -o "$T/r.png"
-rejects "rejects a missing model"      "cannot open"              $BIN -m "$T/nonexistent" -i tests/data/tiny0.png -o "$T/r.png"
-rejects "rejects an unknown model"     "unknown model"            $BIN -m "$MODELS" -n nope -i tests/data/tiny0.png -o "$T/r.png"
+
+backend() { # name, -g value
+  b=$1; run="$BIN -g $2"
+  for n in realesr-animevideov3 realesrgan-x4plus realesrgan-x4plus-anime; do
+    if $TO $run -m "$MODELS" -n $n -i tests/data/tiny0.png -o "$T/${b}_$n.png" >"$T/log" 2>&1; then
+      check "$b $n matches golden" $PNGDIFF "$T/${b}_$n.png" tests/esrgan/golden/$n.png 1
+    else bad "$b $n" "$(tail -1 "$T/log")"; fi
+  done
+  # animevideov3 pads tiles by its receptive field radius, so tiling must not change the result
+  $run -m "$MODELS" -i tests/data/frame0.png -o "$T/${b}_whole.png" >/dev/null 2>&1
+  $run -m "$MODELS" -t 64 -i tests/data/frame0.png -o "$T/${b}_tiled.png" >/dev/null 2>&1
+  check "$b tiled equals untiled" $PNGDIFF "$T/${b}_whole.png" "$T/${b}_tiled.png" 1
+  check "$b directory with changing image sizes" $run -m "$MODELS" -i "$S" -o "$T/real_$b"
+  check "$b size change does not affect results" $PNGDIFF "$T/real_$b/x.png" "$T/${b}_realesr-animevideov3.png" 0
+
+  rejects "$b rejects a truncated model"   "truncated"                $run -m "$T/m_trunc" -i tests/data/tiny0.png -o "$T/r.png"
+  rejects "$b rejects trailing model data" "unexpected trailing data" $run -m "$T/m_trail" -i tests/data/tiny0.png -o "$T/r.png"
+  rejects "$b rejects a missing model"     "cannot open"              $run -m "$T/nonexistent" -i tests/data/tiny0.png -o "$T/r.png"
+  rejects "$b rejects an unknown model"    "unknown model"            $run -m "$MODELS" -n nope -i tests/data/tiny0.png -o "$T/r.png"
+}
+
+backend cpu -1
+# GPU: skip (not fail) on machines without a GL 4.3 device
+if $BIN -g 0 -m "$MODELS" -i tests/data/tiny0.png -o "$T/probe.png" >"$T/log" 2>&1 || ! grep -q "^GPU 0:" "$T/log"; then
+  backend gl 0
+else skp "gl" "$(tail -1 "$T/log")"; fi
 
 summary

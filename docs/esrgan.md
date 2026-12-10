@@ -1,22 +1,25 @@
-# tinyesrgan
+# tinysr
 
-[Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) upscaling in plain C with OpenGL 4.3 core compute shaders (fp32,
-no extensions), with a command line in the style of
-[realesrgan-ncnn-vulkan](https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan). No libraries to link: libEGL is
-`dlopen`ed, and no display server is needed.
+[Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) upscaling in plain C, with a command line in the style of
+[realesrgan-ncnn-vulkan](https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan) and two backends behind one small API
+(`src/esrgan/esrgan.h`):
+
+- **gl**: OpenGL 4.3 core compute shaders, fp32, no extensions; links nothing (libEGL is `dlopen`ed) and needs no
+  display server.
+- **cpu**: AVX2/FMA + OpenMP.
 
 ## Usage
 
 Build as described in the [top-level README](../README.md).
 
 ```sh
-./tinyesrgan -i input.jpg -o output.png
-./tinyesrgan -i input_dir -o output_dir -n realesrgan-x4plus
+./tinysr -i input.jpg -o output.png
+./tinysr -i input_dir -o output_dir -n realesrgan-x4plus
 ```
 
 ```console
-Usage: tinyesrgan -i infile -o outfile [options]...
-       tinyesrgan -i indir -o outdir [options]...
+Usage: tinysr -i infile -o outfile [options]...
+       tinysr -i indir -o outdir [options]...
 
   -h                   show this help
   -v                   verbose output
@@ -27,10 +30,12 @@ Usage: tinyesrgan -i infile -o outfile [options]...
   -m model-path        folder with the models (default=models next to the program)
   -n model-name        realesr-animevideov3 (default) | realesrgan-x4plus | realesrgan-x4plus-anime |
                        realesrnet-x4plus
-  -g gpu-id            gpu device to use (default=auto)
+  -g gpu-id            gpu device to use (-1=cpu, default=auto)
   -j load:proc:save    thread count (default=1:1:2; only the save count has an effect)
   -f format            output image format in directory mode (png/jpg, default=png)
 ```
+
+With `-g` unset the GPU is used, falling back to the CPU.
 
 Differences from realesrgan-ncnn-vulkan: no webp, no TTA (`-x`), one GPU at a time, and the alpha channel is dropped.
 `-s 2` and `-s 3` run the 4x model and downscale the result (bicubic). `realesrnet-x4plus` is not part of the fetched
@@ -45,8 +50,24 @@ residuals and activations are fused into the conv, and the nearest 2x upsample i
 Large images are processed in tiles. animevideov3 pads tiles by its receptive field radius (18 px), so tiling does not
 change its output. The x4plus models have a larger receptive field, so their tiles differ slightly at the seams.
 
+The CPU backend packs 8 channels per element and has one direct 3x3 convolution kernel with the activation and
+residuals fused.
+
+## Speed
+
+One image including setup, Ryzen 5 PRO 4650U (6 threads) and its Radeon iGPU:
+
+| model | input | GPU | CPU |
+|---|---|---|---|
+| animevideov3 | 320x180 | 0.18 s | 0.29 s |
+| animevideov3 | 640x480 | 0.57 s | 1.70 s |
+| x4plus-anime | 128x128 | 0.36 s | 0.82 s |
+| x4plus | 128x128 | 0.73 s | 2.49 s |
+
 ## Accuracy
 
 Weights are the fp16 ncnn files, computed in fp32. Against the PyTorch models with the official `.pth` weights (through
 the earlier Python implementation, which matched PyTorch within 1 level) the output differs by at most 1 uint8 level for
 animevideov3 and 2 for x4plus on the test images.
+
+The CPU and GPU backends agree within 1 uint8 level on the test images.

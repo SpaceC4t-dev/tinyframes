@@ -1,4 +1,4 @@
-/* Headless OpenGL 4.3 compute context, shared by tinyrife and tinyesrgan (glctx.c).
+/* Headless OpenGL 4.3 compute context, shared by tinyrife and tinysr (glctx.c).
  * No GL/EGL headers and nothing to link: libEGL is dlopen()ed and every GL entry point comes from eglGetProcAddress. */
 #ifndef GLCTX_H
 #define GLCTX_H

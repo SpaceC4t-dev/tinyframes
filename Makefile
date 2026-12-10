@@ -1,4 +1,4 @@
-# tinysr: tinyrife (frame interpolation, GPU and CPU) and tinyesrgan (upscaling, GPU).
+# tinyframes: tinyrife (frame interpolation) and tinysr (upscaling), each on the GPU or CPU.
 # Needs a C compiler, make and sh.
 CC     ?= cc
 CFLAGS ?= -O3
@@ -7,19 +7,19 @@ OUT    ?= .
 WARN   := -Wall -Wextra -Wshadow -Wformat=2 -Wundef -Wpointer-arith -Wcast-align -Wstrict-prototypes
 SAN    := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
 INC    := -Isrc/common -Ithird_party
-# only cpu.c is built for AVX2; it checks the CPU at run time
+# only the cpu.c files are built for AVX2; they check the CPU at run time
 CPU    := -march=x86-64-v3 -fopenmp
 HDRS   := $(wildcard src/*/*.h third_party/*.h)
 COMMON := $(B)/common/common.o $(B)/common/glctx.o
 RIFE   := $(B)/rife/main.o $(B)/rife/gl.o $(B)/rife/cpu.o
-ESRGAN := $(B)/esrgan/main.o $(B)/esrgan/gl.o
+ESRGAN := $(B)/esrgan/main.o $(B)/esrgan/model.o $(B)/esrgan/gl.o $(B)/esrgan/cpu.o
 
-all: $(OUT)/tinyrife $(OUT)/tinyesrgan
+all: $(OUT)/tinyrife $(OUT)/tinysr
 
 $(OUT)/tinyrife: $(RIFE) $(COMMON)
 	$(CC) $(CFLAGS) $^ -o $@ -fopenmp -pthread -ldl -lm
-$(OUT)/tinyesrgan: $(ESRGAN) $(COMMON)
-	$(CC) $(CFLAGS) $^ -o $@ -pthread -ldl -lm
+$(OUT)/tinysr: $(ESRGAN) $(COMMON)
+	$(CC) $(CFLAGS) $^ -o $@ -fopenmp -pthread -ldl -lm
 
 $(B)/common/%.o: src/common/%.c $(HDRS) | $(B)/common
 	$(CC) $(CFLAGS) -pthread $(INC) -c $< -o $@
@@ -29,6 +29,8 @@ $(B)/rife/cpu.o: src/rife/cpu.c $(HDRS) | $(B)/rife
 	$(CC) $(CFLAGS) $(CPU) -pthread $(INC) -Isrc/rife -c $< -o $@
 $(B)/esrgan/%.o: src/esrgan/%.c $(HDRS) | $(B)/esrgan
 	$(CC) $(CFLAGS) -pthread $(INC) -Isrc/esrgan -I$(B)/esrgan -c $< -o $@
+$(B)/esrgan/cpu.o: src/esrgan/cpu.c $(HDRS) | $(B)/esrgan
+	$(CC) $(CFLAGS) $(CPU) -pthread $(INC) -Isrc/esrgan -c $< -o $@
 $(B)/rife/gl.o: $(B)/rife/shaders.h
 $(B)/esrgan/gl.o: $(B)/esrgan/shaders.h
 
@@ -56,8 +58,8 @@ test: test-rife test-esrgan
 test-rife: $(OUT)/tinyrife $(B)/rife/fake $(B)/rife/test_kernels $(B)/pngdiff
 	$(B)/rife/test_kernels
 	BUILD=$(B)/rife PNGDIFF=$(B)/pngdiff BIN=$(OUT)/tinyrife tests/rife/run.sh
-test-esrgan: $(OUT)/tinyesrgan $(B)/esrgan/fake $(B)/pngdiff
-	BUILD=$(B)/esrgan PNGDIFF=$(B)/pngdiff BIN=$(OUT)/tinyesrgan tests/esrgan/run.sh
+test-esrgan: $(OUT)/tinysr $(B)/esrgan/fake $(B)/pngdiff
+	BUILD=$(B)/esrgan PNGDIFF=$(B)/pngdiff BIN=$(OUT)/tinysr tests/esrgan/run.sh
 
 # the whole test suite again under AddressSanitizer + UBSan
 sanitize:
@@ -67,12 +69,12 @@ sanitize:
 lint: $(B)/rife/shaders.h $(B)/esrgan/shaders.h
 	$(CC) $(WARN) -Werror -pthread $(INC) -fsyntax-only src/common/*.c tests/pngdiff.c
 	$(CC) $(WARN) -Werror $(CPU) -pthread $(INC) -Isrc/rife -I$(B)/rife -fsyntax-only src/rife/*.c tests/rife/*.c
-	$(CC) $(WARN) -Werror -pthread $(INC) -Isrc/esrgan -I$(B)/esrgan -fsyntax-only src/esrgan/*.c tests/esrgan/*.c
+	$(CC) $(WARN) -Werror $(CPU) -pthread $(INC) -Isrc/esrgan -I$(B)/esrgan -fsyntax-only src/esrgan/*.c tests/esrgan/*.c
 
 $(B)/common $(B)/rife $(B)/esrgan:
 	mkdir -p $@
 
 clean:
-	rm -rf build tinyrife tinyesrgan
+	rm -rf build tinyrife tinysr
 
 .PHONY: all test test-rife test-esrgan sanitize lint clean

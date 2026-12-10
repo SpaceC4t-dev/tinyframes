@@ -1,34 +1,21 @@
-/* Real-ESRGAN on OpenGL 4.3 compute shaders, fp32. The GLSL lives in shaders/ (embedded at build time as shaders.h).
+/* Real-ESRGAN on OpenGL 4.3 compute shaders, fp32: the GL backend of esrgan.h. The GLSL lives in shaders/ (embedded at
+ * build time as shaders.h).
  *
- * Two fixed architectures are hardcoded, and the ncnn .bin is read in export order:
- *   RRDBNet          realesrgan-x4plus, realesrnet-x4plus (23 blocks), realesrgan-x4plus-anime (6 blocks)
- *   SRVGGNetCompact  realesr-animevideov3
  * Channel concatenation is a contiguous range of planes, so the RRDB dense blocks write each conv's output straight into
  * its slice of one buffer.
  */
-#include <math.h>
-
 #include "common.h"
 #include "esrgan.h"
 #include "glctx.h"
+#include "model.h"
 #include "shaders.h"
 
-#define SCALE 4
 #define MAX_LAYERS 400
 #define MAX_STEPS 400
 #define MAX_BUFS 16
 #define FLUSH_FLOPS 100e9   /* submit roughly every 0.1 s of GPU work on a 1 TFLOP/s iGPU */
-#define SRVGG_CONVS 18
 
 enum { PX = 1, OT = 4, LX = 16, LY = 4 };   /* conv tiling: pixels per thread, out-channel groups per workgroup, local size */
-
-static const struct { const char *name, *file; int blocks, tile, pad; } MODELS[] = {
-  /* blocks 0 = SRVGGNetCompact. Its receptive field radius is 18, so with that padding tiling is exact. */
-  {"realesr-animevideov3", "realesr-animevideov3-x4", 0, 512, 18},
-  {"realesrgan-x4plus", "realesrgan-x4plus", 23, 256, 10},
-  {"realesrnet-x4plus", "realesrnet-x4plus", 23, 256, 10},
-  {"realesrgan-x4plus-anime", "realesrgan-x4plus-anime", 6, 256, 10},
-};
 
 typedef struct { GLuint wt, bias, slope; } Layer;
 
@@ -38,7 +25,7 @@ typedef struct {
 } Step;
 
 struct Esrgan {
-  int blocks, tile, pad;
+  Model m;          /* architecture and tile layout; its weights are freed once uploaded */
   Layer layers[MAX_LAYERS];
   int nlayers;
   /* the network, built for one window size */
@@ -56,67 +43,27 @@ struct Esrgan {
 
 /* ------------------------------------------------------------------ weights */
 
-static float half_to_float(uint16_t h) {
-  int e = (h >> 10) & 31, m = h & 1023;
-  float f = e == 0 ? ldexpf((float)m, -24) : e == 31 ? (m ? NAN : INFINITY) : ldexpf((float)(m | 1024), e - 25);
-  return (h >> 15) ? -f : f;
-}
-
-static void read_exact(FILE *f, void *dst, size_t bytes, const char *path) {
-  if (fread(dst, 1, bytes, f) != bytes) die("%s: truncated weights", path);
-}
-
-/* One ncnn convolution (fp16 tag, halves padded to 4 bytes, fp32 bias), packed as wt[oc4][ic4][tap] = mat4 with column
- * i = input channel and row j = output channel (std430: column major). */
-static void read_conv(Esrgan *e, FILE *f, const char *path, int outc, int inc) {
-  size_t n = (size_t)outc * inc * 9, hbytes = (n * 2 + 3) / 4 * 4;
-  uint32_t tag = 0;
-  read_exact(f, &tag, 4, path);
-  if (tag != 0x01306B47u) die("%s: bad weight tag (wrong model file for this -n?)", path);
-  uint16_t *half = xmalloc_c(hbytes);
-  read_exact(f, half, hbytes, path);
-  int oc4 = cdiv(outc, 4), ic4 = cdiv(inc, 4);
+/* Upload one convolution, packed as wt[oc4][ic4][tap] = mat4 with column i = input channel and row j = output channel
+ * (std430: column major). */
+static void upload(Esrgan *e, const Weights *s) {
+  int oc4 = cdiv(s->outc, 4), ic4 = cdiv(s->inc, 4);
   size_t wn = (size_t)oc4 * ic4 * 9 * 16;
   float *wt = xmalloc_c(wn * sizeof(float));
   memset(wt, 0, wn * sizeof(float));
-  for (int o = 0; o < outc; o++)
-    for (int i = 0; i < inc; i++)
+  for (int o = 0; o < s->outc; o++)
+    for (int i = 0; i < s->inc; i++)
       for (int tap = 0; tap < 9; tap++)
-        wt[((((size_t)(o / 4) * ic4 + i / 4) * 9 + tap) * 4 + i % 4) * 4 + o % 4] =
-            half_to_float(half[((size_t)o * inc + i) * 9 + tap]);
+        wt[((((size_t)(o / 4) * ic4 + i / 4) * 9 + tap) * 4 + i % 4) * 4 + o % 4] = s->w[((size_t)o * s->inc + i) * 9 + tap];
   float *bias = xmalloc_c((size_t)oc4 * 4 * sizeof(float));
   memset(bias, 0, (size_t)oc4 * 4 * sizeof(float));
-  read_exact(f, bias, (size_t)outc * sizeof(float), path);
+  memcpy(bias, s->bias, (size_t)s->outc * sizeof(float));
   if (e->nlayers >= MAX_LAYERS) die("too many layers");
   Layer *l = &e->layers[e->nlayers++];
   l->wt = gl_buffer(wn * sizeof(float), wt);
   l->bias = gl_buffer((size_t)oc4 * 16, bias);
-  l->slope = 0;
-  free(half);
+  l->slope = s->slope ? gl_buffer((size_t)s->outc * sizeof(float), s->slope) : 0;
   free(wt);
   free(bias);
-}
-
-static void load_model(Esrgan *e, const char *path) {
-  FILE *f = fopen(path, "rb");
-  if (!f) die("cannot open %s", path);
-  if (!e->blocks) {   /* SRVGG: 17 x (conv, PReLU), then the 48-channel conv */
-    for (int i = 0; i < SRVGG_CONVS - 1; i++) {
-      read_conv(e, f, path, 64, i ? 64 : 3);
-      float slope[64];
-      read_exact(f, slope, sizeof slope, path);
-      e->layers[e->nlayers - 1].slope = gl_buffer(sizeof slope, slope);
-    }
-    read_conv(e, f, path, 48, 64);
-  } else {            /* RRDBNet: conv_first, blocks x 3 dense blocks x 5 convs, conv_body, up1, up2, hr, last */
-    read_conv(e, f, path, 64, 3);
-    for (int b = 0; b < e->blocks * 3; b++)
-      for (int c = 0; c < 5; c++) read_conv(e, f, path, c < 4 ? 32 : 64, 64 + 32 * c);
-    for (int i = 0; i < 4; i++) read_conv(e, f, path, 64, 64);
-    read_conv(e, f, path, 3, 64);
-  }
-  if (fgetc(f) != EOF) die("%s: unexpected trailing data (wrong model file for this -n?)", path);
-  fclose(f);
 }
 
 /* ------------------------------------------------------------------ network construction */
@@ -170,7 +117,7 @@ static void build_rrdb(Esrgan *e) {
   add_conv(e, l, CONV(.in = e->img, .out = F, .h = h, .w = w, .ic4 = 1, .oc4 = 16, .linear = 1));
   add_conv(e, l, CONV(.in = e->img, .out = x, .h = h, .w = w, .ic4 = 1, .oc4 = 16, .linear = 1));
   l++;
-  for (int b = 0; b < e->blocks; b++) {
+  for (int b = 0; b < e->m.blocks; b++) {
     /* rdb1: x -> y, rdb2: y -> z, rdb3: z -> y (+ RRDB residual from x); the next RRDB reads y */
     GLuint io[3][2] = {{x, y}, {y, z}, {z, y}};
     for (int k = 0; k < 3; k++) {
@@ -222,43 +169,32 @@ static void build_net(Esrgan *e, int h, int w) {
   e->nh = h, e->nw = w;
   e->img = gl_buffer((size_t)h * w * 16, NULL);
   e->unpack = gl_program(SRC_UNPACK, "#define W %d\n#define H %d\n", w, h);
-  if (e->blocks) build_rrdb(e);
+  if (e->m.blocks) build_rrdb(e);
   else build_srvgg(e);
 }
 
 /* ------------------------------------------------------------------ API */
 
-const char *esrgan_init(int gpu_id) { return gl_init(gpu_id); }
-
-Esrgan *esrgan_new(const char *model_dir, const char *name, int tile) {
-  int m = -1;
-  for (size_t i = 0; i < sizeof MODELS / sizeof *MODELS; i++)
-    if (!strcmp(MODELS[i].name, name)) m = (int)i;
-  if (m < 0)
-    die("unknown model %s (realesr-animevideov3, realesrgan-x4plus, realesrgan-x4plus-anime, realesrnet-x4plus)", name);
+static Esrgan *create(const char *model_dir, const char *name, int tile) {
   Esrgan *e = xmalloc_c(sizeof *e);
   memset(e, 0, sizeof *e);
-  e->blocks = MODELS[m].blocks;
-  e->tile = tile ? tile : MODELS[m].tile;
-  e->pad = MODELS[m].pad;
-  char *path = fmt_alloc("%s/%s.bin", model_dir, MODELS[m].file);
-  load_model(e, path);
-  free(path);
+  model_load(&e->m, model_dir, name, tile);
+  for (int i = 0; i < e->m.n; i++) upload(e, &e->m.layers[i]);
+  model_free(&e->m);
   return e;
 }
 
-void esrgan_free(Esrgan *e) {
+static void destroy(Esrgan *e) {
   free(e);
   gl_shutdown();   /* the GL buffers and programs go away with the context */
 }
 
-const char *esrgan_device(const Esrgan *e) {
+static const char *device(const Esrgan *e) {
   (void)e;
   return (const char *)glGetString(GL_RENDERER);
 }
 
 static int imin(int a, int b) { return a < b ? a : b; }
-static int imax(int a, int b) { return a > b ? a : b; }
 
 static void run_tile(Esrgan *e, int wx, int wy, const int valid[4]) {
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, e->raw_in);
@@ -288,13 +224,10 @@ static void run_tile(Esrgan *e, int wx, int wy, const int valid[4]) {
   glFinish();
 }
 
-void esrgan_upscale(Esrgan *e, const uint8_t *rgb, int w, int h, uint8_t *out) {
+static void upscale(Esrgan *e, const uint8_t *rgb, int w, int h, uint8_t *out) {
   if ((int64_t)w * h > (1 << 24)) die("image too large: %dx%d", w, h);
-  /* core tile size, split evenly so no tile is mostly padding (e.g. 640 wide, tile 256 -> 3 x 214) */
-  int th = cdiv(h, cdiv(h, e->tile)), tw = cdiv(w, cdiv(w, e->tile));
-  int nh = imin(h, th + 2 * e->pad), nw = imin(w, tw + 2 * e->pad);
-  if (nh == h && nw == w) th = h, tw = w;   /* fits in one window: run untiled */
-  if (nh != e->nh || nw != e->nw) build_net(e, nh, nw);
+  Grid g = model_grid(&e->m, w, h);
+  if (g.nh != e->nh || g.nw != e->nw) build_net(e, g.nh, g.nw);
 
   size_t in_bytes = (size_t)w * h * 3, n_out = (size_t)w * h * SCALE * SCALE;
   if (w != e->w || h != e->h) {
@@ -310,12 +243,10 @@ void esrgan_upscale(Esrgan *e, const uint8_t *rgb, int w, int h, uint8_t *out) {
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, e->raw_in);
   glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)in_bytes, rgb);
 
-  /* Windows have one fixed size; edge windows shift inward and get extra context instead of shrinking. */
-  for (int y0 = 0; y0 < h; y0 += th)
-    for (int x0 = 0; x0 < w; x0 += tw) {
-      int y1 = imin(y0 + th, h), x1 = imin(x0 + tw, w);
-      int wy = imin(imax(y0 - e->pad, 0), h - nh), wx = imin(imax(x0 - e->pad, 0), w - nw);
-      int valid[4] = {SCALE * (x0 - wx), SCALE * (y0 - wy), SCALE * (x1 - wx), SCALE * (y1 - wy)};
+  for (int y0 = 0; y0 < h; y0 += g.th)
+    for (int x0 = 0; x0 < w; x0 += g.tw) {
+      int wx, wy, valid[4];
+      model_window(&e->m, &g, w, h, x0, y0, &wx, &wy, valid);
       run_tile(e, wx, wy, valid);
     }
 
@@ -330,3 +261,5 @@ void esrgan_upscale(Esrgan *e, const uint8_t *rgb, int w, int h, uint8_t *out) {
   glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)(n_out * 3), out);
   if (glGetError() != GL_NO_ERROR) die("OpenGL error while upscaling a %dx%d image", w, h);
 }
+
+const EsrganBackend esrgan_gl = {gl_init, create, destroy, device, upscale};
