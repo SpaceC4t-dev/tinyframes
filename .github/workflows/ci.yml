@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/cache@v6
+        with:
+          path: models
+          key: models-${{ hashFiles('fetch_models.sh') }}
+      - run: ./fetch_models.sh
+      - run: make lint
+      # GPU cases are skipped when the runner has no OpenGL 4.3 device
+      - run: make -j"$(nproc)" test
+      - run: make -j"$(nproc)" sanitize
