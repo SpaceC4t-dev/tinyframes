@@ -89,6 +89,10 @@ backend() { # name, -g value
 }
 
 backend cpu -1
+# with only software OpenGL available (forced here, on Mesa), automatic mode must not pick it over the CPU backend
+if LIBGL_ALWAYS_SOFTWARE=1 $TO $BIN -v -m "$MODELS" -i tests/data/tiny0.png -o "$T/sw.png" >"$T/log" 2>&1 && ! grep -q "llvmpipe\|softpipe" "$T/log"; then
+  ok "auto mode skips software OpenGL"
+else bad "auto mode skips software OpenGL" "$(grep -m1 'device\|backend' "$T/log")"; fi
 # GPU: skip (not fail) on machines without a GL 4.3 device
 if $BIN -g 0 -m "$MODELS" -i tests/data/tiny0.png -o "$T/probe.png" >"$T/log" 2>&1 || ! grep -q "^GPU 0:" "$T/log"; then
   backend gl 0

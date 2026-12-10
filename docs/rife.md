@@ -2,7 +2,7 @@
 
 RIFE v4.6 frame interpolation ([Practical-RIFE](https://github.com/hzwer/Practical-RIFE) weights, via the
 [rife-ncnn-vulkan](https://github.com/nihui/rife-ncnn-vulkan) model files) in plain C, with two backends behind one
-small API (`src/rife.h`):
+small API (`src/rife/rife.h`):
 
 - **gl**: OpenGL 4.3 core compute shaders, fp32, no extensions; links nothing (libEGL is `dlopen`ed) and needs no
   display server.

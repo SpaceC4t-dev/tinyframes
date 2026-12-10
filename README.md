@@ -11,7 +11,7 @@ shaders; libEGL is `dlopen`ed and no display server is needed. The CPU code is A
 
 ## Build and run
 
-Needs a C compiler, make and sh. Fetching the models also needs curl, sha256sum and unzip.
+Needs Linux on x86-64, a C compiler, make and sh. Fetching the models also needs curl, sha256sum and unzip.
 
 ```sh
 ./fetch_models.sh       # models -> models/ (or: ./fetch_models.sh rife|esrgan)
@@ -21,6 +21,8 @@ make test
 ./tinyrife -i input_frames -o output_frames
 ./tinyesrgan -i input.jpg -o output.png
 ```
+
+JPEG EXIF orientation is ignored: rotate such photos before processing.
 
 ## Layout
 

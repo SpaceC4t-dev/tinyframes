@@ -39,7 +39,15 @@ static struct {
   EGLContext ctx;
 } egl;
 
-static const char *try_display(EGLDisplay dpy) {
+/* Is the current context rendered on the CPU by Mesa or SwiftShader? */
+static int is_software(void) {
+  const unsigned char *(*getString)(GLenum) = NULL;
+  *(void **)&getString = egl.getProc("glGetString");
+  const char *r = getString ? (const char *)getString(GL_RENDERER) : NULL;
+  return r && (strstr(r, "llvmpipe") || strstr(r, "softpipe") || strstr(r, "SwiftShader"));
+}
+
+static const char *try_display(EGLDisplay dpy, int allow_software) {
   EGLint maj, min, n = 0;
   if (!dpy || !egl.initialize(dpy, &maj, &min)) return "eglInitialize failed";
   const EGLint cfg_attr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_NONE};
@@ -52,6 +60,10 @@ static const char *try_display(EGLDisplay dpy) {
   else if (!egl.chooseConfig(dpy, cfg_attr, &cfg, 1, &n) || n < 1) err = "no EGL config";
   else if (!(ctx = egl.createContext(dpy, cfg, NULL, ctx_attr))) err = "cannot create an OpenGL 4.3 core context";
   else if (!egl.makeCurrent(dpy, NULL, NULL, ctx)) err = "eglMakeCurrent failed";
+  else if (!allow_software && is_software()) {
+    err = "only software OpenGL found";
+    egl.makeCurrent(dpy, NULL, NULL, NULL);
+  }
   if (err) {
     if (ctx) egl.destroyContext(dpy, ctx);
     egl.terminate(dpy);
@@ -86,12 +98,13 @@ const char *gl_init(int gpu_id) {
   const char *err = "no EGL display";
   if (gpu_id >= 0) {
     if (gpu_id >= ndev) return "no such GPU id";
-    err = try_display(platformDisplay(EGL_PLATFORM_DEVICE_EXT, devs[gpu_id], NULL));
+    err = try_display(platformDisplay(EGL_PLATFORM_DEVICE_EXT, devs[gpu_id], NULL), 1);
   } else {
-    /* surfaceless (Mesa picks the GPU), then each device, then the window system's default display */
-    if (platformDisplay) err = try_display(platformDisplay(EGL_PLATFORM_SURFACELESS_MESA, NULL, NULL));
-    for (int i = 0; err && i < ndev; i++) err = try_display(platformDisplay(EGL_PLATFORM_DEVICE_EXT, devs[i], NULL));
-    if (err) err = try_display(egl.getDisplay(NULL));
+    /* surfaceless (Mesa picks the GPU), then each device, then the window system's default display. Software renderers
+     * are skipped: the CPU backends are far faster than shaders emulated on the CPU. */
+    if (platformDisplay) err = try_display(platformDisplay(EGL_PLATFORM_SURFACELESS_MESA, NULL, NULL), 0);
+    for (int i = 0; err && i < ndev; i++) err = try_display(platformDisplay(EGL_PLATFORM_DEVICE_EXT, devs[i], NULL), 0);
+    if (err) err = try_display(egl.getDisplay(NULL), 0);
   }
   if (err) return err;
 

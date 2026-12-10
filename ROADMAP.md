@@ -8,16 +8,7 @@ Main convs run at 74-80% of fp32 peak, so the remaining work is mostly features,
 
 Priority order:
 
-### 1. Scene-cut detection (quality, small)
-
-On hard cuts RIFE produces a morph / cross-fade (e.g. a colour change plus text appearing between two frames).
-Practical-RIFE compares the two frames at low resolution (SSIM threshold) and duplicates a frame instead of interpolating.
-
-- Small GPU reduction over a downscaled frame pair (or reuse block-0 input), threshold configurable.
-- Expose in directory mode (`--scene-thresh`, off = always interpolate).
-- ~30 lines.
-
-### 2. `scale` option for 4K / large motion (speed + quality, small)
+### 1. `scale` option for 4K / large motion (speed + quality, small)
 
 Practical-RIFE's `scale` runs the whole flow network at reduced resolution (0.5 is standard for 4K); only the final warp
 happens at full resolution.
@@ -26,7 +17,7 @@ happens at full resolution.
 - 4K on this iGPU: ~1 s/frame at scale 1 vs ~0.25-0.3 s at scale 0.5 (estimate). Also more robust to very large motion.
 - Expose as `-u` (UHD mode), as in rife-ncnn-vulkan.
 
-### 3. Shader tuning (speed, medium)
+### 2. Shader tuning (speed, medium)
 
 Expected total: roughly 111 -> 100 ms at 720p.
 
@@ -42,21 +33,21 @@ Method: `./tinyrife -v -b N ...` for GPU time per stage, convert to % of peak
 VGPRs / waves / spills / instruction mix. Lock clocks
 (`echo high > /sys/class/drm/card1/device/power_dpm_force_performance_level`) for stable numbers.
 
-### 4. Portability (medium)
+### 3. Portability (medium)
 
 GL 4.3 core + fp32 was chosen for compatibility but has only been verified on one AMD GPU.
 
 - Run `make test` and `./tinyrife -b 10` on Intel and NVIDIA (Linux and Windows).
 - OpenGL ES 3.1 variant (same GLSL plus precision qualifiers) for Raspberry Pi 5 / Android.
 
-### 5. Newer RIFE models (larger)
+### 4. Newer RIFE models (larger)
 
 RIFE 4.7-4.26 add a small feature encoder and wider blocks; noticeably better on hard motion than 4.6.
 
 - Same layer types (3x3 conv, LeakyReLU, deconv + PixelShuffle, warp), so the shaders mostly carry over.
 - Needs a weight loader for those models and an updated reference.
 
-### 6. Integration (larger)
+### 5. Integration (larger)
 
 - VapourSynth plugin or ffmpeg filter on top of `rife.h`.
 

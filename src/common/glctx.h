@@ -49,7 +49,7 @@ typedef uint64_t GLuint64;
 GL_FUNCS(X)
 #undef X
 
-/* Make a GL 4.3 core context current. gpu_id -1 picks automatically, N >= 0 is the N-th EGL device. No display server
+/* Make a GL 4.3 core context current. gpu_id -1 picks a hardware GPU, N >= 0 is the N-th EGL device. No display server
  * is needed. Returns NULL on success, else why it failed. */
 const char *gl_init(int gpu_id);
 void gl_shutdown(void);   /* releases the context and with it every GL object */
