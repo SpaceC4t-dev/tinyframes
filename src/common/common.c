@@ -152,19 +152,9 @@ uint8_t *load_rgb(const char *path, int *w, int *h) {
   return stbi_load(path, w, h, &c, 3);
 }
 
-static void write_to_file(void *f, void *data, int size) { fwrite(data, 1, (size_t)size, f); }
-
-/* not stbi_write_jpg(): the vendored copy passes the wrong context to its file writer and crashes */
-static int save_jpg(const char *path, const uint8_t *rgb, int w, int h) {
-  FILE *f = fopen(path, "wb");
-  if (!f) return 0;
-  int ok = stbi_write_jpg_to_func(write_to_file, f, w, h, 3, rgb, 95) && !ferror(f);
-  return fclose(f) == 0 && ok;
-}
-
 static int save_rgb(const char *path, const uint8_t *rgb, int w, int h) {
   const char *ext = path_ext(path);
-  if (ext && !strcmp(ext, "jpg")) return save_jpg(path, rgb, w, h);
+  if (ext && !strcmp(ext, "jpg")) return stbi_write_jpg(path, w, h, 3, rgb, 95);
   return stbi_write_png(path, w, h, 3, rgb, w * 3);
 }
 
