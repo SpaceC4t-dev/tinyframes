@@ -51,8 +51,9 @@ residuals and activations are fused into the conv, and the nearest 2x upsample i
 Large images are processed in tiles. animevideov3 pads tiles by its receptive field radius (18 px), so tiling does not
 change its output. The x4plus models have a larger receptive field, so their tiles differ slightly at the seams.
 
-The CPU backend packs 8 channels per element and has one direct 3x3 convolution kernel with the activation and
-residuals fused.
+The CPU backend packs 8 channels per element and runs every conv as Winograd F(4x4, 3x3) (shared with tinyrife, in
+`src/common/wino.h`), with the activation and residuals fused into its output transform. The transformed weights take
+4x the space: about 550 MB peak memory for x4plus.
 
 ## Speed
 
@@ -60,10 +61,10 @@ One image including setup, Ryzen 5 PRO 4650U (6 threads) and its Radeon iGPU:
 
 | model | input | GPU | CPU |
 |---|---|---|---|
-| animevideov3 | 320x180 | 0.18 s | 0.29 s |
-| animevideov3 | 640x480 | 0.57 s | 1.70 s |
-| x4plus-anime | 128x128 | 0.36 s | 0.82 s |
-| x4plus | 128x128 | 0.73 s | 2.49 s |
+| animevideov3 | 320x180 | 0.11 s | 0.12 s |
+| animevideov3 | 640x480 | 0.48 s | 0.52 s |
+| x4plus-anime | 128x128 | 0.24 s | 0.26 s |
+| x4plus | 128x128 | 0.71 s | 0.67 s |
 
 ## Accuracy
 

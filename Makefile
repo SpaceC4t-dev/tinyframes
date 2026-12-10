@@ -29,6 +29,9 @@ $(B)/rife/cpu.o: src/rife/cpu.c $(HDRS) | $(B)/rife
 	$(CC) $(CFLAGS) $(CPU) -pthread $(INC) -Isrc/rife -c $< -o $@
 $(B)/esrgan/%.o: src/esrgan/%.c $(HDRS) | $(B)/esrgan
 	$(CC) $(CFLAGS) -pthread $(INC) -Isrc/esrgan -I$(B)/esrgan -c $< -o $@
+# main.c resizes in parallel (-s 2/3, alpha)
+$(B)/esrgan/main.o: src/esrgan/main.c $(HDRS) | $(B)/esrgan
+	$(CC) $(CFLAGS) -fopenmp -pthread $(INC) -Isrc/esrgan -c $< -o $@
 $(B)/esrgan/cpu.o: src/esrgan/cpu.c $(HDRS) | $(B)/esrgan
 	$(CC) $(CFLAGS) $(CPU) -pthread $(INC) -Isrc/esrgan -c $< -o $@
 $(B)/rife/gl.o: $(B)/rife/shaders.h

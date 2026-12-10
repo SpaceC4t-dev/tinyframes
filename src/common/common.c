@@ -236,6 +236,7 @@ static void *saver_main(void *p) {
 }
 
 void saver_start(Saver *s, int threads) {
+  stbi_write_png_compression_level = 5;   /* stb's fastest: encoding can take as long as the model */
   s->n = threads;
   s->threads = xmalloc_c((size_t)threads * sizeof(pthread_t));
   q_init(&s->q, 2 * threads + 2);

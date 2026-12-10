@@ -1,9 +1,10 @@
 /* Real-ESRGAN on the CPU (AVX2/FMA + OpenMP), fp32: the CPU backend of esrgan.h.
  *
- * Tensors are packed by 8 channels, [C/8][H+2][W+2][8], with a zero border of one pixel, so a 3x3 convolution needs no
- * bounds checks. Channel concatenation is a contiguous range of channel blocks, so the RRDB dense blocks write each
- * conv's output straight into its slice of one buffer (as the GL backend does). All work is one direct convolution that
- * computes 16 output channels for 6 pixels at a time, with the activation and residuals fused into it.
+ * Tensors are packed by 8 channels, [C/8][rows][cols][8], with a zero border of one pixel (and padding on the right and
+ * bottom up to whole 4x4 tiles), so a convolution needs no bounds checks. Channel concatenation is a contiguous range of
+ * channel blocks, so the RRDB dense blocks write each conv's output straight into its slice of one buffer (as the GL
+ * backend does). All work is one Winograd F(4x4, 3x3) convolution, with the activation and residuals fused into its
+ * output transform.
  */
 #include <immintrin.h>
 #include <math.h>
@@ -12,8 +13,8 @@
 #include "common.h"
 #include "esrgan.h"
 #include "model.h"
+#include "wino.h"
 
-#define TILE_PX 6        /* pixels per kernel call: 12 accumulator registers */
 #define MAX_TENSORS 10
 
 typedef struct {
@@ -21,11 +22,17 @@ typedef struct {
   float *data;
 } Tensor;
 
-/* One layer's weights packed for the kernel: [oc/16][ic][9][16], with oc rounded up to 16 and ic to 8. */
+/* One layer's weights in the Winograd domain: [36][oc/16][ic][16], with oc rounded up to 16 and ic to 8. */
 typedef struct {
   int oc, ic;
-  float *w, *bias, *slope;
+  float *u, *bias, *slope;
 } Layer;
+
+#define MAX_IC 192
+#define MAX_OC 64
+/* floats of per-thread scratch: 6 transformed input tiles, then their products */
+#define KS(icb) ((size_t)(icb) * 48 + 16)   /* stride between the 36 input slices; + 1 cache line for L1 sets */
+#define SCRATCH (36 * KS(MAX_IC / 8) + (size_t)6 * 36 * MAX_OC)
 
 struct Esrgan {
   Model m;
@@ -33,14 +40,18 @@ struct Esrgan {
   int nh, nw;            /* window size the tensors were allocated for */
   Tensor t[MAX_TENSORS];
   int nt;
+  float *scratch;        /* SCRATCH floats per thread */
   char device[64];
 };
 
-static size_t plane(const Tensor *t) { return (size_t)(t->h + 2) * (t->w + 2) * 8; }
+/* allocated rows or columns for n pixels: whole 4x4 tiles plus the border */
+static int padded(int n) { return (n + 3) / 4 * 4 + 2; }
 
-/* 8 channels of block cb at pixel (y, x); y and x may be -1 or h / w (the zero border) */
+static size_t plane(const Tensor *t) { return (size_t)padded(t->h) * padded(t->w) * 8; }
+
+/* 8 channels of block cb at pixel (y, x); y and x may be -1 or reach into the zero padding */
 static inline float *at(const Tensor *t, int cb, int y, int x) {
-  return t->data + (size_t)cb * plane(t) + ((size_t)(y + 1) * (t->w + 2) + (x + 1)) * 8;
+  return t->data + (size_t)cb * plane(t) + ((size_t)(y + 1) * padded(t->w) + (x + 1)) * 8;
 }
 
 static Tensor *new_tensor(Esrgan *e, int c, int h, int w) {
@@ -71,56 +82,70 @@ typedef struct {
   float as, r1s;         /* 0 means 1 */
 } Conv;
 
-/* n pixels (n <= TILE_PX) of output block ob (16 channels) starting at (y, x). Inlined with constant n. */
-static inline __attribute__((always_inline)) void kernel(const Layer *l, const Conv *c, int ob, int y, int x, const int n) {
-  __m256 acc[TILE_PX][2];
-  __m256 b0 = _mm256_loadu_ps(l->bias + ob * 16), b1 = _mm256_loadu_ps(l->bias + ob * 16 + 8);
-  for (int p = 0; p < n; p++) acc[p][0] = b0, acc[p][1] = b1;
-  const float *w = l->w + (size_t)ob * l->ic * 9 * 16;
-  size_t row = (size_t)(c->in->w + 2) * 8;
-  for (int ic = 0; ic < l->ic; ic++) {
-    const float *src = at(c->in, ic / 8, y - 1, x - 1) + ic % 8;
-    for (int ky = 0; ky < 3; ky++) {
-      for (int kx = 0; kx < 3; kx++, w += 16) {
-        __m256 w0 = _mm256_load_ps(w), w1 = _mm256_load_ps(w + 8);
-        const float *s = src + ky * row + kx * 8;
-        for (int p = 0; p < n; p++) {
-          __m256 v = _mm256_broadcast_ss(s + p * 8);
-          acc[p][0] = _mm256_fmadd_ps(v, w0, acc[p][0]);
-          acc[p][1] = _mm256_fmadd_ps(v, w1, acc[p][1]);
-        }
-      }
-    }
+/* Output transform of the tile at (4ty, 4tx) for output channel block cb, then bias, activation and residuals.
+ * m: 36 vectors, k-th at m + k*ks. */
+static inline void out_tile(const Layer *l, const Conv *c, const float *m, size_t ks, int cb, int ty, int tx) {
+  __m256 s[4][6];
+  for (int j = 0; j < 6; j++) {
+    WINO_AT(_mm256_loadu_ps(m + (0 * 6 + j) * ks), _mm256_loadu_ps(m + (1 * 6 + j) * ks),
+            _mm256_loadu_ps(m + (2 * 6 + j) * ks), _mm256_loadu_ps(m + (3 * 6 + j) * ks),
+            _mm256_loadu_ps(m + (4 * 6 + j) * ks), _mm256_loadu_ps(m + (5 * 6 + j) * ks),
+            s[0][j], s[1][j], s[2][j], s[3][j]);
   }
   const __m256 zero = _mm256_setzero_ps();
+  __m256 bias = _mm256_loadu_ps(l->bias + cb * 8);
+  __m256 slope = l->slope ? _mm256_loadu_ps(l->slope + cb * 8) : _mm256_set1_ps(0.2f);
   __m256 vas = _mm256_set1_ps(c->as != 0 ? c->as : 1.0f), vr1s = _mm256_set1_ps(c->r1s != 0 ? c->r1s : 1.0f);
-  for (int half = 0; half < 2; half++) {
-    int cb = ob * 2 + half;                       /* output channel block, relative to oco */
-    __m256 slope = l->slope ? _mm256_loadu_ps(l->slope + cb * 8) : _mm256_set1_ps(0.2f);
-    for (int p = 0; p < n; p++) {
-      __m256 r = acc[p][half];
+  int ny = c->out->h - 4 * ty < 4 ? c->out->h - 4 * ty : 4;
+  int nx = c->out->w - 4 * tx < 4 ? c->out->w - 4 * tx : 4;
+  for (int i = 0; i < ny; i++) {
+    __m256 o[4];
+    WINO_AT(s[i][0], s[i][1], s[i][2], s[i][3], s[i][4], s[i][5], o[0], o[1], o[2], o[3]);
+    int y = 4 * ty + i;
+    for (int j = 0; j < nx; j++) {
+      int x = 4 * tx + j;
+      __m256 r = _mm256_add_ps(o[j], bias);
       if (!c->linear) r = _mm256_fmadd_ps(slope, _mm256_min_ps(r, zero), _mm256_max_ps(r, zero));
       r = _mm256_mul_ps(r, vas);
-      if (c->r1) r = _mm256_fmadd_ps(vr1s, _mm256_load_ps(at(c->r1, cb, y, x + p)), r);
-      if (c->r2) r = _mm256_add_ps(r, _mm256_load_ps(at(c->r2, cb, y, x + p)));
-      _mm256_store_ps(at(c->out, c->oco / 8 + cb, y, x + p), r);
+      if (c->r1) r = _mm256_fmadd_ps(vr1s, _mm256_load_ps(at(c->r1, cb, y, x)), r);
+      if (c->r2) r = _mm256_add_ps(r, _mm256_load_ps(at(c->r2, cb, y, x)));
+      _mm256_store_ps(at(c->out, c->oco / 8 + cb, y, x), r);
     }
   }
 }
 
-static void conv(const Layer *l, Conv c) {
-  int h = c.out->h, w = c.out->w;
-  #pragma omp parallel for collapse(2) schedule(dynamic, 2)
-  for (int ob = 0; ob < l->oc / 16; ob++) {
-    for (int y = 0; y < h; y++) {
-      int x = 0;
-      for (; x + TILE_PX <= w; x += TILE_PX) kernel(l, &c, ob, y, x, TILE_PX);
-      for (; x < w; x++) kernel(l, &c, ob, y, x, 1);
+/* Each thread takes 6 tiles at a time: transform their input, multiply, transform back. */
+static void conv(const Esrgan *e, const Layer *l, Conv c) {
+  int tw = (c.out->w + 3) / 4, tiles = (c.out->h + 3) / 4 * tw;
+  int icb = l->ic / 8, nob = l->oc / 16;
+  size_t ks = KS(icb), ms = (size_t)36 * l->oc;     /* floats per tile of products */
+  size_t row = (size_t)padded(c.in->w) * 8;
+  #pragma omp parallel
+  {
+    float *v = e->scratch + (size_t)omp_get_thread_num() * SCRATCH;   /* [36][icb][6][8] */
+    float *m = v + 36 * ks;                                           /* [6][36][oc] */
+    #pragma omp for schedule(dynamic, 1)
+    for (int t0 = 0; t0 < tiles; t0 += 6) {
+      int n = tiles - t0 < 6 ? tiles - t0 : 6;
+      for (int i = 0; i < 6; i++) {
+        int ty = (t0 + i) / tw, tx = (t0 + i) % tw;
+        for (int cb = 0; cb < icb; cb++) {
+          float *dst = v + (size_t)cb * 48 + i * 8;
+          if (i < n) wino_in(at(c.in, cb, 4 * ty - 1, 4 * tx - 1), row, dst, ks);
+          else for (int k = 0; k < 36; k++) _mm256_storeu_ps(dst + k * ks, _mm256_setzero_ps());
+        }
+      }
+      for (int k = 0; k < 36; k++)
+        for (int ob = 0; ob < nob; ob++)
+          wino_gemm_6x16(v + k * ks, l->u + ((size_t)k * nob + ob) * l->ic * 16, icb, m + (size_t)k * l->oc + ob * 16, ms);
+      for (int i = 0; i < n; i++)
+        for (int cb = 0; cb < nob * 2; cb++)
+          out_tile(l, &c, m + (size_t)i * ms + cb * 8, l->oc, cb, (t0 + i) / tw, (t0 + i) % tw);
     }
   }
 }
 
-#define CONV(l, ...) conv((l), (Conv){__VA_ARGS__})
+#define CONV(l, ...) conv(e, (l), (Conv){__VA_ARGS__})
 
 /* nearest 2x */
 static void upsample(const Tensor *in, Tensor *out) {
@@ -229,14 +254,14 @@ static const char *init(int gpu_id) {
 static Layer pack(const Weights *s) {
   Layer l;
   l.oc = (s->outc + 15) / 16 * 16, l.ic = (s->inc + 7) / 8 * 8;
-  size_t n = (size_t)l.oc * l.ic * 9;
-  l.w = aligned_alloc(64, (n * sizeof(float) + 63) & ~(size_t)63);
-  if (!l.w) die("out of memory");
-  memset(l.w, 0, n * sizeof(float));
+  if (l.oc > MAX_OC || l.ic > MAX_IC) die("unsupported layer size %dx%d", s->inc, s->outc);
+  size_t bytes = (size_t)l.oc * l.ic * 9 * sizeof(float);
+  float *full = xmalloc_c(bytes);            /* the weights padded with zeros to oc x ic */
+  memset(full, 0, bytes);
   for (int o = 0; o < s->outc; o++)
-    for (int i = 0; i < s->inc; i++)
-      for (int k = 0; k < 9; k++)
-        l.w[(((size_t)(o / 16) * l.ic + i) * 9 + k) * 16 + o % 16] = s->w[((size_t)o * s->inc + i) * 9 + k];
+    memcpy(full + (size_t)o * l.ic * 9, s->w + (size_t)o * s->inc * 9, (size_t)s->inc * 9 * sizeof(float));
+  l.u = wino_weights(full, l.oc, l.ic, 4);
+  free(full);
   l.bias = xmalloc_c((size_t)l.oc * sizeof(float));
   memset(l.bias, 0, (size_t)l.oc * sizeof(float));
   memcpy(l.bias, s->bias, (size_t)s->outc * sizeof(float));
@@ -255,14 +280,18 @@ static Esrgan *create(const char *model_dir, const char *name, int tile) {
   model_load(&e->m, model_dir, name, tile);
   e->layers = xmalloc_c((size_t)e->m.n * sizeof(Layer));
   for (int i = 0; i < e->m.n; i++) e->layers[i] = pack(&e->m.layers[i]);
+  size_t bytes = (size_t)omp_get_max_threads() * SCRATCH * sizeof(float);
+  e->scratch = aligned_alloc(64, (bytes + 63) & ~(size_t)63);
+  if (!e->scratch) die("out of memory");
   snprintf(e->device, sizeof e->device, "CPU, AVX2, %d threads", omp_get_max_threads());
   return e;
 }
 
 static void destroy(Esrgan *e) {
   free_tensors(e);
-  for (int i = 0; i < e->m.n; i++) free(e->layers[i].w), free(e->layers[i].bias), free(e->layers[i].slope);
+  for (int i = 0; i < e->m.n; i++) free(e->layers[i].u), free(e->layers[i].bias), free(e->layers[i].slope);
   free(e->layers);
+  free(e->scratch);
   model_free(&e->m);
   free(e);
 }

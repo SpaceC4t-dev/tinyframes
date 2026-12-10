@@ -61,6 +61,7 @@ static void cubic_weights(double t, double c[4]) {
 
 static uint8_t *resize(const uint8_t *src, int sw, int sh, int dw, int dh, int channels) {
   uint8_t *dst = xmalloc_c((size_t)dw * dh * channels);
+  #pragma omp parallel for schedule(static)
   for (int y = 0; y < dh; y++) {
     double fy = (y + 0.5) * sh / dh - 0.5, cy[4];
     int iy = (int)floor(fy);
