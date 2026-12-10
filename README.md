@@ -39,3 +39,15 @@ make test       # or test-rife, test-esrgan; model and GPU cases are skipped whe
 make sanitize   # the same under AddressSanitizer + UBSan
 make lint       # warnings as errors
 ```
+
+## License
+
+The code is under the [MIT License](LICENSE). `third_party/` holds [stb](https://github.com/nothings/stb) headers
+(public domain or MIT).
+
+The models are not part of this repository; `fetch_models.sh` downloads them from their publishers, under their own
+licenses:
+
+- RIFE: [Practical-RIFE](https://github.com/hzwer/Practical-RIFE) (MIT), model files from
+  [rife-ncnn-vulkan](https://github.com/nihui/rife-ncnn-vulkan) (MIT)
+- Real-ESRGAN: [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) (BSD 3-Clause)
