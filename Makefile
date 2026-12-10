@@ -1,4 +1,4 @@
-# tinyframes: tinyrife (frame interpolation) and tinysr (upscaling), each on the GPU or CPU.
+# tinyframes: tinyrife (frame interpolation) and tinyesrgan (upscaling), each on the GPU or CPU.
 # Needs a C compiler, make and sh.
 CC     ?= cc
 CFLAGS ?= -O3
@@ -14,11 +14,11 @@ COMMON := $(B)/common/common.o $(B)/common/glctx.o
 RIFE   := $(B)/rife/main.o $(B)/rife/gl.o $(B)/rife/cpu.o
 ESRGAN := $(B)/esrgan/main.o $(B)/esrgan/model.o $(B)/esrgan/gl.o $(B)/esrgan/cpu.o
 
-all: $(OUT)/tinyrife $(OUT)/tinysr
+all: $(OUT)/tinyrife $(OUT)/tinyesrgan
 
 $(OUT)/tinyrife: $(RIFE) $(COMMON)
 	$(CC) $(CFLAGS) $^ -o $@ -fopenmp -pthread -ldl -lm
-$(OUT)/tinysr: $(ESRGAN) $(COMMON)
+$(OUT)/tinyesrgan: $(ESRGAN) $(COMMON)
 	$(CC) $(CFLAGS) $^ -o $@ -fopenmp -pthread -ldl -lm
 
 $(B)/common/%.o: src/common/%.c $(HDRS) | $(B)/common
@@ -58,8 +58,8 @@ test: test-rife test-esrgan
 test-rife: $(OUT)/tinyrife $(B)/rife/fake $(B)/rife/test_kernels $(B)/pngdiff
 	$(B)/rife/test_kernels
 	BUILD=$(B)/rife PNGDIFF=$(B)/pngdiff BIN=$(OUT)/tinyrife tests/rife/run.sh
-test-esrgan: $(OUT)/tinysr $(B)/esrgan/fake $(B)/pngdiff
-	BUILD=$(B)/esrgan PNGDIFF=$(B)/pngdiff BIN=$(OUT)/tinysr tests/esrgan/run.sh
+test-esrgan: $(OUT)/tinyesrgan $(B)/esrgan/fake $(B)/pngdiff
+	BUILD=$(B)/esrgan PNGDIFF=$(B)/pngdiff BIN=$(OUT)/tinyesrgan tests/esrgan/run.sh
 
 # the whole test suite again under AddressSanitizer + UBSan
 sanitize:
@@ -75,6 +75,6 @@ $(B)/common $(B)/rife $(B)/esrgan:
 	mkdir -p $@
 
 clean:
-	rm -rf build tinyrife tinysr
+	rm -rf build tinyrife tinyesrgan
 
 .PHONY: all test test-rife test-esrgan sanitize lint clean

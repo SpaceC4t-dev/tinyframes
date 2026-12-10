@@ -1,6 +1,6 @@
 build/
 /tinyrife
-/tinysr
+/tinyesrgan
 models/
 inputs/
 outputs/

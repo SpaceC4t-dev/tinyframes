@@ -3,7 +3,7 @@
 Small, portable spatial and temporal super-resolution in plain C:
 
 - **tinyrife**: frame interpolation with RIFE v4.6, on the GPU or CPU. [Details](docs/rife.md)
-- **tinysr**: image upscaling with Real-ESRGAN, on the GPU or CPU. [Details](docs/esrgan.md)
+- **tinyesrgan**: image upscaling with Real-ESRGAN, on the GPU or CPU. [Details](docs/esrgan.md)
 
 The command lines follow [rife-ncnn-vulkan](https://github.com/nihui/rife-ncnn-vulkan) and
 [realesrgan-ncnn-vulkan](https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan). The GPU code is OpenGL 4.3 compute
@@ -15,11 +15,11 @@ Needs a C compiler, make and sh. Fetching the models also needs curl, sha256sum 
 
 ```sh
 ./fetch_models.sh       # models -> models/ (or: ./fetch_models.sh rife|esrgan)
-make                    # ./tinyrife ./tinysr
+make                    # ./tinyrife ./tinyesrgan
 make test
 
 ./tinyrife -i input_frames -o output_frames
-./tinysr -i input.jpg -o output.png
+./tinyesrgan -i input.jpg -o output.png
 ```
 
 ## Layout

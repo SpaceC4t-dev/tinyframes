@@ -1,4 +1,4 @@
-/* tinysr: command line in the style of realesrgan-ncnn-vulkan. */
+/* tinyesrgan: command line in the style of realesrgan-ncnn-vulkan. */
 #include <math.h>
 
 #include "common.h"
@@ -7,8 +7,8 @@
 #define AHEAD 2   /* images decoded ahead of the upscaling */
 
 static const char USAGE[] =
-    "Usage: tinysr -i infile -o outfile [options]...\n"
-    "       tinysr -i indir -o outdir [options]...\n\n"
+    "Usage: tinyesrgan -i infile -o outfile [options]...\n"
+    "       tinyesrgan -i indir -o outdir [options]...\n\n"
     "  -h                   show this help\n"
     "  -v                   verbose output\n"
     "  -i input-path        input image path (jpg/png) or directory\n"

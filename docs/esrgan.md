@@ -1,4 +1,4 @@
-# tinysr
+# tinyesrgan
 
 [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) upscaling in plain C, with a command line in the style of
 [realesrgan-ncnn-vulkan](https://github.com/xinntao/Real-ESRGAN-ncnn-vulkan) and two backends behind one small API
@@ -13,13 +13,13 @@
 Build as described in the [top-level README](../README.md).
 
 ```sh
-./tinysr -i input.jpg -o output.png
-./tinysr -i input_dir -o output_dir -n realesrgan-x4plus
+./tinyesrgan -i input.jpg -o output.png
+./tinyesrgan -i input_dir -o output_dir -n realesrgan-x4plus
 ```
 
 ```console
-Usage: tinysr -i infile -o outfile [options]...
-       tinysr -i indir -o outdir [options]...
+Usage: tinyesrgan -i infile -o outfile [options]...
+       tinyesrgan -i indir -o outdir [options]...
 
   -h                   show this help
   -v                   verbose output

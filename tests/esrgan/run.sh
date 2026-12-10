@@ -6,7 +6,7 @@
 # (within 2 uint8 levels); the tolerance of 1 here covers differences between GL drivers.
 cd "$(dirname "$0")/../.." || exit 2
 B=${BUILD:-build/esrgan}
-BIN=${BIN:-./tinysr}
+BIN=${BIN:-./tinyesrgan}
 PNGDIFF=${PNGDIFF:-build/pngdiff}
 TO=; command -v timeout >/dev/null 2>&1 && TO="timeout 120"
 MODELS=${MODELS:-models}
