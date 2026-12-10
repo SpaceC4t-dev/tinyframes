@@ -1,0 +1,212 @@
+/* tinyrife: command line in the style of rife-ncnn-vulkan. */
+#include "common.h"
+#include "rife.h"
+
+#define AHEAD 4   /* frames decoded ahead of the interpolation */
+
+static const char USAGE[] =
+    "Usage: tinyrife -0 infile -1 infile1 -o outfile [options]...\n"
+    "       tinyrife -i indir -o outdir [options]...\n\n"
+    "  -h                   show this help\n"
+    "  -v                   verbose output\n"
+    "  -0 input0-path       input image0 path (jpg/png)\n"
+    "  -1 input1-path       input image1 path (jpg/png)\n"
+    "  -i input-path        input image directory (jpg/png)\n"
+    "  -o output-path       output image path (jpg/png) or directory\n"
+    "  -n num-frame         target frame count (default=N*2)\n"
+    "  -s time-step         time step (0~1, default=0.5)\n"
+    "  -m model-path        rife v4.6 model path (default=models/rife-v4.6 next to the program)\n"
+    "  -g gpu-id            gpu device to use (-1=cpu, default=auto)\n"
+    "  -j load:proc:save    thread count (default=1:1:4; only the save count has an effect)\n"
+    "  -f format            output image format in directory mode (png/jpg, default=png)\n"
+    "  -b runs              pair mode: also time this many interpolations\n";
+
+typedef struct {
+  const char *in0, *in1, *indir, *out, *model, *format;
+  int numframe, gpu, auto_gpu, save_threads, verbose, bench;
+  float timestep;
+} Options;
+
+static const RifeBackend *open_backend(const Options *o) {
+  if (!o->auto_gpu && o->gpu < 0) {
+    const char *err = rife_cpu.init(-1);
+    if (err) die("%s", err);
+    return &rife_cpu;
+  }
+  const char *err = rife_gl.init(o->auto_gpu ? -1 : o->gpu);
+  if (!err) return &rife_gl;
+  if (!o->auto_gpu) die("GPU %d: %s", o->gpu, err);
+  fprintf(stderr, "no usable GPU (%s), using the CPU\n", err);
+  err = rife_cpu.init(-1);
+  if (err) die("%s", err);
+  return &rife_cpu;
+}
+
+static int cmp_d(const void *a, const void *b) { return (*(const double *)a > *(const double *)b) - (*(const double *)a < *(const double *)b); }
+
+static void run_pair(const Options *o) {
+  int w, h, w1, h1;
+  uint8_t *a = load_rgb(o->in0, &w, &h), *b = load_rgb(o->in1, &w1, &h1);
+  if (!a || !b) die("cannot read %s", a ? o->in1 : o->in0);
+  if (w != w1 || h != h1) die("frame sizes differ: %dx%d vs %dx%d", w, h, w1, h1);
+  if (!path_ext(o->out)) die("output must end in .png or .jpg: %s", o->out);
+
+  const RifeBackend *be = open_backend(o);
+  Rife *r = be->create(h, w, o->model);
+  if (o->verbose) fprintf(stderr, "backend: %s\n", be->name(r));
+  uint8_t *out = xmalloc_c((size_t)h * w * 3);
+  be->push(r, a);
+  be->push(r, b);
+  be->interpolate(r, o->timestep, out);
+
+  if (o->bench > 0) {
+    double *ms = xmalloc_c((size_t)o->bench * sizeof(double));
+    for (int i = 0; i < o->bench; i++) ms[i] = be->time_ms(r, o->timestep);
+    qsort(ms, (size_t)o->bench, sizeof(double), cmp_d);
+    printf("%dx%d: interpolation %.1f ms median, %.1f ms min\n", w, h, ms[o->bench / 2], ms[0]);
+    if (o->verbose) be->print_profile(r);
+    free(ms);
+  }
+  Saver s;
+  saver_start(&s, 1);
+  saver_write(&s, fmt_alloc("%s", o->out), out, w, h);
+  saver_finish(&s);
+  if (o->verbose) fprintf(stderr, "%s %s %g -> %s done\n", o->in0, o->in1, o->timestep, o->out);
+  be->destroy(r);
+  free(a);
+  free(b);
+}
+
+typedef struct {
+  char **paths;
+  int n, w, h;
+  Queue q;
+  char *error;   /* written before q_close(), read after q_pop() returns NULL */
+} Loader;
+
+static void *loader_main(void *p) {
+  Loader *l = p;
+  for (int i = 0; i < l->n; i++) {
+    int w, h;
+    uint8_t *rgb = load_rgb(l->paths[i], &w, &h);
+    if (!rgb) {
+      l->error = fmt_alloc("cannot read %s", l->paths[i]);
+      break;
+    }
+    if (w != l->w || h != l->h) {
+      l->error = fmt_alloc("size mismatch at %s: %dx%d, expected %dx%d", l->paths[i], w, h, l->w, l->h);
+      free(rgb);
+      break;
+    }
+    q_push(&l->q, rgb);
+  }
+  q_close(&l->q);
+  return NULL;
+}
+
+static void run_dir(const Options *o) {
+  int n;
+  char **src = list_images(o->indir, &n);
+  if (n < 2) die("need at least 2 images in %s (found %d)", o->indir, n);
+  int total = o->numframe ? o->numframe : 2 * n;
+  Loader l = {.paths = src, .n = n};
+  uint8_t *first = load_rgb(src[0], &l.w, &l.h);
+  if (!first) die("cannot read %s", src[0]);
+  free(first);
+  make_dirs(o->out);
+  if (same_file(o->indir, o->out)) die("input and output directory are the same: outputs would overwrite inputs");
+
+  const RifeBackend *be = open_backend(o);
+  Rife *r = be->create(l.h, l.w, o->model);
+  if (o->verbose) fprintf(stderr, "backend: %s\n", be->name(r));
+  size_t nbytes = (size_t)l.h * l.w * 3;
+
+  q_init(&l.q, AHEAD);
+  pthread_t loader;
+  if (pthread_create(&loader, NULL, loader_main, &l) != 0) die("cannot start the loader thread");
+  Saver s;
+  saver_start(&s, o->save_threads);
+
+  uint8_t *pair[2] = {NULL, NULL};   /* pixels of the last two pushed frames */
+  int pushed = 0;
+  double scale = (double)n / total, t0 = now_s();
+  for (int i = 0; i < total; i++) {
+    /* output i sits at input position i * n / total (as in rife-ncnn-vulkan) */
+    double pos = i * scale;
+    int left = (int)pos;
+    float t = (float)(pos - left);
+    if (left >= n - 1) left = n - 2, t = 1.0f;
+    while (pushed < left + 2) {
+      uint8_t *rgb = q_pop(&l.q);
+      if (!rgb) die("%s", l.error ? l.error : "image loader stopped early");
+      free(pair[0]);
+      pair[0] = pair[1], pair[1] = rgb;
+      be->push(r, rgb);
+      pushed++;
+    }
+    if (saver_error()) die("%s", saver_error());
+    char *dst = fmt_alloc("%s/%08d.%s", o->out, i + 1, o->format);
+    if (t == 0.0f || t == 1.0f) {   /* an input frame: copy the file if the format matches */
+      int k = left + (t == 1.0f);
+      if (!strcmp(path_ext(src[k]), o->format)) {
+        saver_copy(&s, src[k], dst);
+      } else {
+        uint8_t *rgb = xmalloc_c(nbytes);
+        memcpy(rgb, pair[t == 1.0f], nbytes);
+        saver_write(&s, dst, rgb, l.w, l.h);
+      }
+    } else {
+      uint8_t *mid = xmalloc_c(nbytes);
+      be->interpolate(r, t, mid);
+      saver_write(&s, dst, mid, l.w, l.h);
+    }
+    if (o->verbose) fprintf(stderr, "%d/%d done\n", i + 1, total);
+  }
+  /* drain frames a small -n never reached, so the loader can finish and bad files are still reported */
+  for (uint8_t *rgb; (rgb = q_pop(&l.q)) != NULL;) free(rgb);
+  pthread_join(loader, NULL);
+  if (l.error) die("%s", l.error);
+  saver_finish(&s);
+  if (o->verbose) fprintf(stderr, "%d -> %d frames (%dx%d) in %.1fs\n", n, total, l.w, l.h, now_s() - t0);
+
+  q_destroy(&l.q);
+  be->destroy(r);
+  free(pair[0]);
+  free(pair[1]);
+  for (int i = 0; i < n; i++) free(src[i]);
+  free((void *)src);
+}
+
+int main(int argc, char **argv) {
+  Options o = {.format = "png", .auto_gpu = 1, .save_threads = 4, .timestep = 0.5f};
+  for (int i = 1; i < argc; i++) {
+    const char *a = argv[i];
+    if (!strcmp(a, "-h")) { fputs(USAGE, stdout); return 0; }
+    if (!strcmp(a, "-v")) { o.verbose = 1; continue; }
+    if (a[0] != '-' || !a[1] || a[2] || !strchr("01ionsmgjfb", a[1]) || i + 1 >= argc) die("bad argument: %s\n\n%s", a, USAGE);
+    const char *v = argv[++i];
+    int ok = 1;
+    switch (a[1]) {
+      case '0': o.in0 = v; break;
+      case '1': o.in1 = v; break;
+      case 'i': o.indir = v; break;
+      case 'o': o.out = v; break;
+      case 'm': o.model = v; break;
+      case 'n': ok = parse_int(v, &o.numframe) && o.numframe > 0; break;
+      case 's': ok = parse_float(v, &o.timestep) && o.timestep >= 0 && o.timestep <= 1; break;
+      case 'g': ok = parse_int(v, &o.gpu) && o.gpu >= -1; o.auto_gpu = 0; break;
+      case 'j': ok = (o.save_threads = parse_jobs(v)) > 0; break;
+      case 'f': o.format = v; ok = !strcmp(v, "png") || !strcmp(v, "jpg"); break;
+      case 'b': ok = parse_int(v, &o.bench) && o.bench > 0; break;
+    }
+    if (!ok) die("bad value for %s: %s", a, v);
+  }
+  int pair = o.in0 && o.in1 && !o.indir, dir = o.indir && !o.in0 && !o.in1;
+  if (!o.out || (!pair && !dir)) die("%s", USAGE);
+  char *default_model = exe_relative("models/rife-v4.6");
+  if (!o.model) o.model = default_model;
+  if (pair) run_pair(&o);
+  else run_dir(&o);
+  free(default_model);
+  return 0;
+}

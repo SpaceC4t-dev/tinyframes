@@ -1,7 +1,6 @@
-/* A stand-in backend for rife.h: no model, no GPU, and the "interpolated" frame is the linear blend of the two pushed
- * frames at the requested timestep, so the output of the dir and video tools can be predicted exactly. Used to test their
- * file handling, error paths and threading (also under ThreadSanitizer, without a GL driver's own threads in the way). */
-#include <string.h>
+/* A stand-in for both backends: no model, no GPU, and the "interpolated" frame is the linear blend of the two pushed
+ * frames at the requested timestep, so the output of the command line tool can be predicted exactly. */
+#include "common.h"
 #include "rife.h"
 
 struct Rife {
@@ -10,31 +9,35 @@ struct Rife {
   uint8_t *prev, *last;
 };
 
-Rife *rife_new(int h, int w, const char *model_dir) {
+static const char *init(int gpu_id) { return gpu_id > 0 ? "no such GPU id" : NULL; }
+
+static Rife *create(int h, int w, const char *model_dir) {
   (void)model_dir;
-  Rife *r = calloc(1, sizeof *r);
-  if (!r) rife_die("out of memory");
+  Rife *r = xmalloc_c(sizeof *r);
+  r->count = 0;
   r->nbytes = (size_t)h * w * 3;
-  r->prev = malloc(r->nbytes), r->last = malloc(r->nbytes);
-  if (!r->prev || !r->last) rife_die("out of memory");
+  r->prev = xmalloc_c(r->nbytes), r->last = xmalloc_c(r->nbytes);
   return r;
 }
 
-void rife_free(Rife *r) { free(r->prev); free(r->last); free(r); }
-const char *rife_backend(const Rife *r) { (void)r; return "fake"; }
+static void destroy(Rife *r) { free(r->prev); free(r->last); free(r); }
+static const char *name(const Rife *r) { (void)r; return "fake"; }
 
-void rife_push(Rife *r, const uint8_t *rgb) {
+static void push(Rife *r, const uint8_t *rgb) {
   uint8_t *t = r->prev; r->prev = r->last; r->last = t;   /* the older slot becomes the newest frame */
   memcpy(r->last, rgb, r->nbytes);
   r->count++;
 }
 
-/* prev * (1 - t) + last * t, rounded; tests/check_video.c computes the same expression. At t = 0.5 this is (a + b + 1) / 2. */
-void rife_interpolate(Rife *r, float timestep, uint8_t *out) {
-  if (r->count < 2) rife_die("push two frames first");
+/* prev * (1 - t) + last * t, rounded. At t = 0.5 this is (a + b + 1) / 2. */
+static void interpolate(Rife *r, float timestep, uint8_t *out) {
+  if (r->count < 2) die("push two frames first");
   double t = (double)timestep;
   for (size_t i = 0; i < r->nbytes; i++) out[i] = (uint8_t)((double)r->prev[i] * (1.0 - t) + (double)r->last[i] * t + 0.5);
 }
 
-double rife_time_ms(Rife *r, float timestep) { (void)r; (void)timestep; return 0; }
-void rife_print_profile(const Rife *r) { (void)r; }
+static double time_ms(Rife *r, float timestep) { (void)r; (void)timestep; return 0; }
+static void print_profile(const Rife *r) { (void)r; }
+
+const RifeBackend rife_gl = {init, create, destroy, name, push, interpolate, time_ms, print_profile};
+const RifeBackend rife_cpu = {init, create, destroy, name, push, interpolate, time_ms, print_profile};

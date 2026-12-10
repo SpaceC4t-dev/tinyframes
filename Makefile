@@ -1,28 +1,27 @@
-# tinyrife: RIFE v4.6 in C. Two backends (src/cpu.c, src/gl.c) implement src/rife.h; each tool (pair, dir, video) is
-# built once per backend: build/cpu, build/cpu_dir, build/cpu_video and build/gl, build/gl_dir, build/gl_video.
-# Needs only a C compiler, make and sh.
-CC     ?= gcc
+# tinyrife: RIFE v4.6 in C, one binary with a GPU (src/gl.c) and a CPU (src/cpu.c) backend.
+# Needs a C compiler, make and sh.
+CC     ?= cc
 CFLAGS ?= -O3
 B      ?= build
+BIN    ?= tinyrife
 WARN   := -Wall -Wextra -Wshadow -Wformat=2 -Wundef -Wpointer-arith -Wcast-align -Wstrict-prototypes
 SAN    := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
 INC    := -Isrc -Ithird_party -I$(B)
-CPU    := -march=native -fopenmp
-DEPS   := src/rife.h src/util.h $(wildcard third_party/*.h) | $(B)
+# only cpu.c is built for AVX2; it checks the CPU at run time
+CPU    := -march=x86-64-v3 -fopenmp
+HDRS   := $(wildcard src/*.h third_party/*.h)
+OBJS   := $(B)/main.o $(B)/common.o $(B)/glctx.o $(B)/gl.o $(B)/cpu.o
 
-all: $(B)/cpu $(B)/cpu_dir $(B)/cpu_video $(B)/gl $(B)/gl_dir $(B)/gl_video
+all: $(BIN)
 
-# each tool with each backend (-pthread is for the reader/writer threads of dir and video)
-CPU_CC = $(CC) $(CFLAGS) $(CPU) -pthread $(INC) $< src/cpu.c -o $@ -lm
-GL_CC  = $(CC) $(CFLAGS) -pthread $(INC) $< src/gl.c -o $@ -ldl -lm
-$(B)/cpu: src/pair.c src/cpu.c $(DEPS)
-	$(CPU_CC)
-$(B)/cpu_%: src/%.c src/cpu.c $(DEPS)
-	$(CPU_CC)
-$(B)/gl: src/pair.c src/gl.c $(B)/shaders.h $(DEPS)
-	$(GL_CC)
-$(B)/gl_%: src/%.c src/gl.c $(B)/shaders.h $(DEPS)
-	$(GL_CC)
+$(BIN): $(OBJS)
+	$(CC) $(CFLAGS) $(OBJS) -o $@ -fopenmp -pthread -ldl -lm
+
+$(B)/%.o: src/%.c $(HDRS) | $(B)
+	$(CC) $(CFLAGS) -pthread $(INC) -c $< -o $@
+$(B)/cpu.o: src/cpu.c $(HDRS) | $(B)
+	$(CC) $(CFLAGS) $(CPU) -pthread $(INC) -c $< -o $@
+$(B)/gl.o: $(B)/shaders.h
 
 # GLSL in shaders/ embedded as C strings
 $(B)/shaders.h: $(wildcard shaders/*) | $(B)
@@ -30,30 +29,26 @@ $(B)/shaders.h: $(wildcard shaders/*) | $(B)
 
 # --- tests ---
 
-# dir and video against a fake backend ("interpolation" = linear blend of the two frames): their file handling,
-# threading and error paths are tested with exactly predictable output, no model and no GPU
-$(B)/fake_%: src/%.c tests/fake.c $(DEPS)
-	$(CC) $(CFLAGS) -pthread $(INC) $< tests/fake.c -o $@ -lm
+# the CLI against a fake backend ("interpolation" = linear blend of the two frames): file handling, threading and error
+# paths with exactly predictable output, no model and no GPU
+$(B)/fake: src/main.c src/common.c tests/fake.c $(HDRS) | $(B)
+	$(CC) $(CFLAGS) -pthread $(INC) src/main.c src/common.c tests/fake.c -o $@ -lm
 
-# ThreadSanitizer is only meaningful against the fake backend: with the real ones it reports libgomp's and Mesa's threads
-$(B)/tsan_%: src/%.c tests/fake.c $(DEPS)
-	$(CC) -O1 -g -fsanitize=thread -pthread $(INC) $< tests/fake.c -o $@ -lm
+$(B)/test_kernels: tests/test_kernels.c src/cpu.c $(HDRS) | $(B)
+	$(CC) $(CFLAGS) $(CPU) -pthread $(INC) $< -o $@ -lm
 
-$(B)/test_kernels: tests/test_kernels.c src/cpu.c $(DEPS)
-	$(CC) $(CFLAGS) $(CPU) $(INC) $< -o $@ -lm
-
-# the checkers are not under test themselves: always plain -O2, so `make sanitize` reports on the programs only
-$(B)/pngdiff $(B)/check_dir $(B)/check_video: $(B)/%: tests/%.c $(DEPS)
+# the checker is not under test itself
+$(B)/pngdiff: tests/pngdiff.c $(HDRS) | $(B)
 	$(CC) -O2 $(INC) $< -o $@ -lm
 
-# kernel unit tests (no model needed), then end-to-end golden tests (need ./fetch_model.sh; GL tests skip without a GL 4.3 context)
-test: all $(B)/test_kernels $(B)/pngdiff $(B)/check_dir $(B)/check_video $(B)/fake_dir $(B)/fake_video
+# kernel unit tests (no model needed), then end-to-end tests (need ./fetch_model.sh; GPU tests skip without GL 4.3)
+test: $(BIN) $(B)/fake $(B)/test_kernels $(B)/pngdiff
 	$(B)/test_kernels
-	BUILD=$(B) tests/run.sh
+	BUILD=$(B) BIN=./$(BIN) tests/run.sh
 
-# the whole test suite again under AddressSanitizer + UBSan, plus the two threaded tools under ThreadSanitizer
+# the whole test suite again under AddressSanitizer + UBSan
 sanitize:
-	$(MAKE) B=build/san CFLAGS='$(SAN)' build/san/tsan_dir build/san/tsan_video test
+	$(MAKE) B=build/san BIN=build/san/tinyrife CFLAGS='$(SAN)' test
 
 # warnings as errors (no conversion warnings: too noisy for numeric code)
 lint: $(B)/shaders.h
@@ -63,6 +58,6 @@ $(B):
 	mkdir -p $@
 
 clean:
-	rm -rf build
+	rm -rf build $(BIN)
 
 .PHONY: all test sanitize lint clean

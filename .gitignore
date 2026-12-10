@@ -1,9 +1,7 @@
 build/
-ext/
-__pycache__/
+/tinyrife
+models/
 inputs/
 outputs/
-*.webm
-*.mp4
 *.o
 *.bak

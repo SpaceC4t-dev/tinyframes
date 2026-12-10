@@ -1,9 +1,10 @@
-
+// Padded RGBA8 -> tight RGB24. Each thread packs 4 pixels into 3 uints (no byte-write races). Dispatched as rows of
+// 1024 workgroups, because only 65535 per dimension are guaranteed.
 layout(local_size_x = 64) in;
 layout(std430, binding = 0) readonly buffer Src { uint src[]; };
 layout(std430, binding = 3) writeonly buffer Dst { uint dst[]; };
 void main() {
-  int t = int(gl_GlobalInvocationID.x), p0 = t * 4, n = IW * IH;
+  int t = int(gl_GlobalInvocationID.y * 65536u + gl_GlobalInvocationID.x), p0 = t * 4, n = IW * IH;
   if (p0 >= n) return;
   uint b[12];
   for (int k = 0; k < 4; k++) {

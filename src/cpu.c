@@ -29,13 +29,14 @@
 
 #include <omp.h>
 
+#include "common.h"
 #include "rife.h"
 
 #define RIFE_SLOPE 0.2f   /* LeakyReLU slope of every activation in v4.6 */
 
 static void *xmalloc(size_t bytes) {
   void *p = malloc(bytes);
-  if (!p) rife_die("out of memory (%zu bytes)", bytes);
+  if (!p) die("out of memory (%zu bytes)", bytes);
   return p;
 }
 
@@ -633,7 +634,8 @@ static void detect_caches(void) {
       fprintf(stderr, "RIFE_CACHE must be L2,L3slice,L3total (e.g. 1M,32M,32M); ignored\n");
     }
   }
-  fprintf(stderr, "Caches: L2 %zu KB/core, L3 %zu KB x %zu (%zu KB total)\n", g_cache.l2 >> 10,
+  if (getenv("RIFE_VERBOSE"))
+    fprintf(stderr, "Caches: L2 %zu KB/core, L3 %zu KB x %zu (%zu KB total)\n", g_cache.l2 >> 10,
          g_cache.l3_slice >> 10, g_cache.l3_total / g_cache.l3_slice, g_cache.l3_total >> 10);
 }
 
@@ -1113,12 +1115,12 @@ static float fp16_to_f32(uint16_t h) {
 
 static void *alloc64(size_t bytes) {
   void *p = aligned_alloc(64, (bytes + 63) & ~(size_t)63);
-  if (!p) rife_die("out of memory (%zu bytes)", bytes);
+  if (!p) die("out of memory (%zu bytes)", bytes);
   return p;
 }
 
 static void die_model(const char *what, const char *path) {
-  rife_die("%s: %s (is this a RIFE v4.6 flownet.bin?)", path, what);
+  die("%s: %s (is this a RIFE v4.6 flownet.bin?)", path, what);
 }
 
 /* One ncnn weight blob: fp16 tag, n halves (padded to 4 bytes), converted to float. */
@@ -1488,7 +1490,7 @@ static double lap(Rife *n, int phase, double since) {
  * Finally out = warp(img0, flow[0:2]) * sigmoid(mask) + warp(img1, flow[2:4]) * (1 - sigmoid(mask)).
  */
 static void net_forward(Rife *n, float timestep) {
-  if (n->count < 2) rife_die("push two frames first");
+  if (n->count < 2) die("push two frames first");
   if (timestep != n->timestep) {
     for (int i = 0; i < n->w * n->h; i++) n->tmap.data[i] = timestep;
     n->timestep = timestep;
@@ -1551,7 +1553,12 @@ static void net_forward(Rife *n, float timestep) {
 
 /* =====================  API (rife.h)  ===================== */
 
-Rife *rife_new(int ih, int iw, const char *model_dir) {
+static const char *cpu_init(int gpu_id) {
+  (void)gpu_id;
+  return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") ? NULL : "the CPU backend needs AVX2 and FMA";
+}
+
+static Rife *cpu_create(int ih, int iw, const char *model_dir) {
   Rife *n = (Rife *)xzalloc(sizeof(Rife));
   int w = (iw + 31) / 32 * 32, h = (ih + 31) / 32 * 32;
   n->iw = iw; n->ih = ih; n->w = w; n->h = h;
@@ -1561,7 +1568,7 @@ Rife *rife_new(int ih, int iw, const char *model_dir) {
   char path[1024];
   snprintf(path, sizeof path, "%s/flownet.bin", model_dir);
   FILE *f = fopen(path, "rb");
-  if (!f) rife_die("cannot open %s", path);
+  if (!f) die("cannot open %s", path);
   for (int b = 0; b < NBLK; b++) n->blk[b] = ifblock_load(f, BLK_CIN[b], BLK_C[b], path);
   if (fgetc(f) != EOF) die_model("unexpected trailing data", path);
   fclose(f);
@@ -1593,7 +1600,7 @@ static void ifblock_free(IFBlock *B) {
   free(B);
 }
 
-void rife_free(Rife *n) {
+static void cpu_destroy(Rife *n) {
   tensor_free(&n->img0); tensor_free(&n->img1); tensor_free(&n->tmap); tensor_free(&n->out);
   for (int b = 0; b < NBLK; b++) {
     tensor_free(&n->x[b]); tensor_free(&n->tmp[b]); tensor_free(&n->flow[b]);
@@ -1606,10 +1613,10 @@ void rife_free(Rife *n) {
   free(n);
 }
 
-const char *rife_backend(const Rife *n) { return n->backend; }
+static const char *cpu_name(const Rife *n) { return n->backend; }
 
 /* RGB24 -> planar float in [0, 1]; the padding beyond iw x ih stays zero. The older frame's tensor is reused. */
-void rife_push(Rife *n, const uint8_t *rgb) {
+static void cpu_push(Rife *n, const uint8_t *rgb) {
   Tensor t = n->img0; n->img0 = n->img1; n->img1 = t;
   #pragma omp parallel for schedule(static)
   for (int y = 0; y < n->ih; y++)
@@ -1621,7 +1628,7 @@ void rife_push(Rife *n, const uint8_t *rgb) {
   n->count++;
 }
 
-void rife_interpolate(Rife *n, float timestep, uint8_t *rgb_out) {
+static void cpu_interpolate(Rife *n, float timestep, uint8_t *rgb_out) {
   net_forward(n, timestep);
   #pragma omp parallel for schedule(static)
   for (int y = 0; y < n->ih; y++)
@@ -1635,7 +1642,7 @@ void rife_interpolate(Rife *n, float timestep, uint8_t *rgb_out) {
     }
 }
 
-double rife_time_ms(Rife *n, float timestep) {
+static double cpu_time_ms(Rife *n, float timestep) {
   if (!n->timing) {   /* the profile covers the timed runs only */
     memset(n->prof, 0, sizeof n->prof);
     n->runs = 0;
@@ -1646,6 +1653,8 @@ double rife_time_ms(Rife *n, float timestep) {
   return now_ms() - t0;
 }
 
-void rife_print_profile(const Rife *n) {
+static void cpu_print_profile(const Rife *n) {
   for (int p = 0; p < P_N && n->runs; p++) printf("  %-22s %7.2f ms\n", P_NAMES[p], n->prof[p] / n->runs);
 }
+
+const RifeBackend rife_cpu = {cpu_init, cpu_create, cpu_destroy, cpu_name, cpu_push, cpu_interpolate, cpu_time_ms, cpu_print_profile};

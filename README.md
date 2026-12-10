@@ -4,65 +4,70 @@ RIFE v4.6 frame interpolation ([Practical-RIFE](https://github.com/hzwer/Practic
 [rife-ncnn-vulkan](https://github.com/nihui/rife-ncnn-vulkan) model files) in plain C, with two backends behind one
 small API (`src/rife.h`):
 
-- **gl**: OpenGL 4.3 core compute shaders, fp32, no extensions; links nothing (libEGL is `dlopen`ed).
-- **cpu**: AVX2/FMA + OpenMP, about 3.5x faster than PyTorch.
+- **gl**: OpenGL 4.3 core compute shaders, fp32, no extensions; links nothing (libEGL is `dlopen`ed) and needs no
+  display server.
+- **cpu**: AVX2/FMA + OpenMP.
 
-Both are hardcoded to this one network and match the PyTorch reference within 1 uint8 level.
+Both are hardcoded to this one network and match the PyTorch reference within 1 uint8 level. The command line follows
+rife-ncnn-vulkan.
 
 ## Build and run
 
-Needs a C compiler, make and sh (and ffmpeg/ffprobe on `PATH` to run the video tool).
+Needs a C compiler, make and sh. Fetching the model also needs curl and sha256sum.
 
 ```sh
-./fetch_model.sh        # model -> ext/
-make                    # build/{cpu,gl}, build/{cpu,gl}_dir, build/{cpu,gl}_video
-make test               # unit + end-to-end tests
+./fetch_model.sh        # model -> models/
+make                    # ./tinyrife
+make test
+./tinyrife -0 0.png -1 1.png -o 01.png
+./tinyrife -i input_frames -o output_frames
 ```
 
-Each tool exists once per backend, with the same options (`-m model_dir` defaults to the fetched model):
+```console
+Usage: tinyrife -0 infile -1 infile1 -o outfile [options]...
+       tinyrife -i indir -o outdir [options]...
 
-```sh
-build/gl       [-m model_dir] [-t 0.5] [-b N] a.png b.png out.png    # one pair; -b N also times N runs
-build/gl_dir   [-m model_dir] [-j 4] in_dir out_dir                  # 2x a PNG sequence
-build/gl_video [-m model_dir] [-x 2] [-t SECONDS] [--vcodec "libsvtav1 -preset 8 -crf 28"] in.webm out.mkv
-build/cpu ...  build/cpu_dir ...  build/cpu_video ...                # the same on the CPU
+  -h                   show this help
+  -v                   verbose output
+  -0 input0-path       input image0 path (jpg/png)
+  -1 input1-path       input image1 path (jpg/png)
+  -i input-path        input image directory (jpg/png)
+  -o output-path       output image path (jpg/png) or directory
+  -n num-frame         target frame count (default=N*2)
+  -s time-step         time step (0~1, default=0.5)
+  -m model-path        rife v4.6 model path (default=models/rife-v4.6 next to the program)
+  -g gpu-id            gpu device to use (-1=cpu, default=auto)
+  -j load:proc:save    thread count (default=1:1:4; only the save count has an effect)
+  -f format            output image format in directory mode (png/jpg, default=png)
+  -b runs              pair mode: also time this many interpolations
 ```
 
-- **pair** writes the frame at `-t` between `a` and `b`. With `-b N`, `RIFE_PROFILE=1` adds the time per stage.
-- **dir** turns `in_dir/*.png` (sorted) into `out_dir/%08d.png`: input 1, in-between, input 2, ... (2N-1 frames). The
-  inputs are copied byte for byte; a reader thread and `-j` writer threads keep PNG I/O off the interpolation thread.
-- **video** pipes raw RGB24 from one ffmpeg into another, with no intermediate files: `-x` times the frame rate, each
-  source frame followed by x-1 interpolated ones (the last frame is repeated), audio copied. `-t` processes only the
-  first N seconds. `FFMPEG` / `FFPROBE` name other binaries.
+Differences from rife-ncnn-vulkan: only the v4.6 model, no webp, no TTA or UHD modes (`-x`, `-z`, `-u`), one device at
+a time. With `-g` unset the GPU is used, falling back to the CPU.
 
 ## Layout
 
 ```
-src/rife.h      the API: rife_new, rife_push, rife_interpolate, rife_free (+ timing)
-src/gl.c        GL backend          shaders/   its GLSL, embedded into the build by embed.sh
-src/cpu.c       CPU backend         (net_forward() is the whole pipeline: read it first)
-src/pair.c dir.c video.c   the tools, each built against both backends; util.h: queue and helpers for dir/video
-tests/          kernel unit tests, end-to-end tests, golden images
-python/         ref_torch.py, the optional PyTorch reference; nothing in the build uses it
-third_party/    stb_image, stb_image_write
+src/main.c               command line, load and save threads
+src/rife.h               the interface both backends implement
+src/gl.c                 GL backend          shaders/   its GLSL, embedded into the build by embed.sh
+src/cpu.c                CPU backend         (net_forward() is the whole pipeline: read it first)
+src/glctx.c, common.c    headless GL context; queue, paths, images (both identical to tinyesrgan's)
+tests/                   kernel unit tests, end-to-end tests, golden images
+third_party/             stb_image, stb_image_write
 ```
 
 ## Tests
 
 ```sh
-make test       # needs the model for the end-to-end part; GL cases are skipped without an OpenGL 4.3 context
-make sanitize   # the same suite under AddressSanitizer + UBSan, and the threaded tools under ThreadSanitizer
+make test       # needs the model for the end-to-end part; GPU cases are skipped without OpenGL 4.3
+make sanitize   # the same suite under AddressSanitizer + UBSan
 make lint       # warnings as errors
 ```
 
 - `tests/test_kernels.c` checks the CPU kernels against naive references (no model needed).
-- `tests/run.sh` runs every tool of both backends: golden images (tolerance 1 uint8 level), CPU against GL, `dir`
-  against `pair`, and rejection of damaged models and bad arguments.
-- `dir` and `video` are also built against a fake backend (`tests/fake.c`: the "interpolated" frame is a linear blend),
-  and `video` against fake `ffmpeg`/`ffprobe` scripts, so their file handling, error paths and threading are checked
-  exactly, without a model, GPU or codec.
-- `python python/ref_torch.py a.png b.png ref.png`, then `build/pngdiff ref.png out.png 1`, checks a backend's output
-  against PyTorch (needs torch, numpy, pillow).
+- `tests/run.sh` checks both backends against golden images (tolerance 1 uint8 level) and each other, and the command
+  line against a fake backend (`tests/fake.c`), without a model or GPU.
 
 ## Implementation
 
@@ -77,8 +82,6 @@ step is one `mat4 * vec4`. Shaders:
 | update | bilinear upsample of block output, accumulate flow (x scale) and mask |
 | final | sigmoid mask, two warps, blend, pack RGBA8 |
 | unpack / pack | tight RGB24 <-> padded RGBA8 on the GPU, so the host does no per-pixel work |
-
-Warp matches `grid_sample(bilinear, padding="border", align_corners=True)`.
 
 Warp matches `grid_sample(bilinear, padding="border", align_corners=True)`.
 
@@ -112,7 +115,7 @@ GL time per frame, AMD Renoir iGPU (Radeon Vega, Mesa 26.2):
 | 1920x1080 | **249.7 ms** | 462.1 ms |
 
 CPU time per frame against the same graph in stock PyTorch (same weights; torch 2.15.0+cpu from pip, with oneDNN),
-mean ms, Ryzen 5 4650U (6C/12T, Zen 2). `python/ref_torch.py ... -b N --threads N` gives the PyTorch side:
+mean ms, Ryzen 5 4650U (6C/12T, Zen 2):
 
 1280x704:
 

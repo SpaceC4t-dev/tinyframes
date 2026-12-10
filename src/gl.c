@@ -1,118 +1,11 @@
-/* RIFE v4.6 on OpenGL 4.3 compute shaders: the GL backend of rife.h.
- *
- * The GLSL lives in shaders/ (embedded at build time as shaders.h). No GL/EGL headers or link-time dependencies:
- * libEGL is dlopen()ed and every GL entry point comes from eglGetProcAddress.
- */
-#include <dlfcn.h>
+/* RIFE v4.6 on OpenGL 4.3 compute shaders: the GL backend of rife.h. The GLSL lives in shaders/ (embedded at build
+ * time as shaders.h). */
 #include <math.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
 
+#include "common.h"
+#include "glctx.h"
 #include "rife.h"
 #include "shaders.h"
-
-/* ------------------------------------------------------------------ minimal EGL / GL declarations */
-
-typedef void *EGLDisplay, *EGLConfig, *EGLContext, *EGLSurface;
-typedef int32_t EGLint;
-typedef unsigned EGLBoolean, EGLenum;
-typedef unsigned GLuint, GLenum, GLbitfield;
-typedef int GLint, GLsizei;
-typedef intptr_t GLsizeiptr, GLintptr;
-typedef char GLchar;
-typedef uint64_t GLuint64;
-
-#define EGL_NONE 0x3038
-#define EGL_SURFACE_TYPE 0x3033
-#define EGL_PBUFFER_BIT 0x0001
-#define EGL_RENDERABLE_TYPE 0x3040
-#define EGL_OPENGL_BIT 0x0008
-#define EGL_OPENGL_API 0x30A2
-#define EGL_CONTEXT_MAJOR_VERSION 0x3098
-#define EGL_CONTEXT_MINOR_VERSION 0x30FB
-#define EGL_CONTEXT_OPENGL_PROFILE_MASK 0x30FD
-#define EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT 0x0001
-
-#define GL_COMPUTE_SHADER 0x91B9
-#define GL_COMPILE_STATUS 0x8B81
-#define GL_LINK_STATUS 0x8B82
-#define GL_INFO_LOG_LENGTH 0x8B84
-#define GL_SHADER_STORAGE_BUFFER 0x90D2
-#define GL_DYNAMIC_DRAW 0x88E8
-#define GL_ALL_BARRIER_BITS 0xFFFFFFFFu
-#define GL_TIME_ELAPSED 0x88BF
-#define GL_QUERY_RESULT 0x8866
-#define GL_RENDERER 0x1F01
-
-#define GL_FUNCS(X)                                                                                                    \
-  X(GLuint, CreateShader, (GLenum)) X(void, ShaderSource, (GLuint, GLsizei, const GLchar *const *, const GLint *))     \
-  X(void, CompileShader, (GLuint)) X(void, GetShaderiv, (GLuint, GLenum, GLint *))                                     \
-  X(void, GetShaderInfoLog, (GLuint, GLsizei, GLsizei *, GLchar *)) X(GLuint, CreateProgram, (void))                   \
-  X(void, AttachShader, (GLuint, GLuint)) X(void, LinkProgram, (GLuint))                                               \
-  X(void, GetProgramiv, (GLuint, GLenum, GLint *)) X(void, GetProgramInfoLog, (GLuint, GLsizei, GLsizei *, GLchar *))  \
-  X(void, DeleteShader, (GLuint)) X(void, UseProgram, (GLuint)) X(GLint, GetUniformLocation, (GLuint, const GLchar *)) \
-  X(void, Uniform1f, (GLint, float)) X(void, GenBuffers, (GLsizei, GLuint *))                                          \
-  X(void, BindBuffer, (GLenum, GLuint)) X(void, BindBufferBase, (GLenum, GLuint, GLuint))                              \
-  X(void, BufferData, (GLenum, GLsizeiptr, const void *, GLenum))                                                      \
-  X(void, BufferSubData, (GLenum, GLintptr, GLsizeiptr, const void *))                                                 \
-  X(void, GetBufferSubData, (GLenum, GLintptr, GLsizeiptr, void *))                                                    \
-  X(void, DispatchCompute, (GLuint, GLuint, GLuint)) X(void, MemoryBarrier, (GLbitfield)) X(void, Finish, (void))      \
-  X(void, GenQueries, (GLsizei, GLuint *)) X(void, BeginQuery, (GLenum, GLuint)) X(void, EndQuery, (GLenum))           \
-  X(void, GetQueryObjectui64v, (GLuint, GLenum, GLuint64 *)) X(const unsigned char *, GetString, (GLenum))
-
-#define X(ret, name, args) static ret(*gl##name) args;
-GL_FUNCS(X)
-#undef X
-
-static struct { EGLDisplay dpy; EGLContext ctx; EGLBoolean (*make_current)(EGLDisplay, EGLSurface, EGLSurface, EGLContext);
-                EGLBoolean (*destroy_context)(EGLDisplay, EGLContext); EGLBoolean (*terminate)(EGLDisplay); } g_egl;
-
-static void gl_init(void) {
-  void *lib = dlopen("libEGL.so.1", RTLD_NOW | RTLD_GLOBAL);
-  if (!lib) rife_die("cannot load libEGL.so.1");
-  EGLDisplay (*getDisplay)(void *) = dlsym(lib, "eglGetDisplay");
-  EGLBoolean (*initialize)(EGLDisplay, EGLint *, EGLint *) = dlsym(lib, "eglInitialize");
-  EGLBoolean (*bindAPI)(EGLenum) = dlsym(lib, "eglBindAPI");
-  EGLBoolean (*chooseConfig)(EGLDisplay, const EGLint *, EGLConfig *, EGLint, EGLint *) = dlsym(lib, "eglChooseConfig");
-  EGLContext (*createContext)(EGLDisplay, EGLConfig, EGLContext, const EGLint *) = dlsym(lib, "eglCreateContext");
-  EGLBoolean (*makeCurrent)(EGLDisplay, EGLSurface, EGLSurface, EGLContext) = dlsym(lib, "eglMakeCurrent");
-  void *(*getProc)(const char *) = dlsym(lib, "eglGetProcAddress");
-  EGLBoolean (*destroyContext)(EGLDisplay, EGLContext) = dlsym(lib, "eglDestroyContext");
-  EGLBoolean (*terminate)(EGLDisplay) = dlsym(lib, "eglTerminate");
-  if (!getDisplay || !initialize || !bindAPI || !chooseConfig || !createContext || !makeCurrent || !getProc)
-    rife_die("libEGL is missing required entry points");
-
-  EGLDisplay dpy = getDisplay(NULL);
-  EGLint maj, min;
-  if (!dpy || !initialize(dpy, &maj, &min)) rife_die("eglInitialize failed");
-  if (!bindAPI(EGL_OPENGL_API)) rife_die("eglBindAPI(OpenGL) failed");
-  const EGLint cfg_attr[] = {EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_BIT, EGL_NONE};
-  EGLConfig cfg;
-  EGLint n = 0;
-  if (!chooseConfig(dpy, cfg_attr, &cfg, 1, &n) || n < 1) rife_die("no EGL config");
-  const EGLint ctx_attr[] = {EGL_CONTEXT_MAJOR_VERSION, 4, EGL_CONTEXT_MINOR_VERSION, 3,
-                             EGL_CONTEXT_OPENGL_PROFILE_MASK, EGL_CONTEXT_OPENGL_CORE_PROFILE_BIT, EGL_NONE};
-  EGLContext ctx = createContext(dpy, cfg, NULL, ctx_attr);
-  if (!ctx) rife_die("cannot create an OpenGL 4.3 core context");
-  if (!makeCurrent(dpy, NULL, NULL, ctx)) rife_die("eglMakeCurrent failed");
-  g_egl.dpy = dpy, g_egl.ctx = ctx, g_egl.make_current = makeCurrent, g_egl.destroy_context = destroyContext, g_egl.terminate = terminate;
-
-#define X(ret, name, args)                                                                                             \
-  if (!(gl##name = (ret(*) args)getProc("gl" #name))) rife_die("missing GL function gl" #name);
-  GL_FUNCS(X)
-#undef X
-}
-
-/* Release the context so the driver frees its own state (all GL objects go with it). */
-static void gl_shutdown(void) {
-  if (!g_egl.dpy) return;
-  g_egl.make_current(g_egl.dpy, NULL, NULL, NULL);
-  if (g_egl.destroy_context) g_egl.destroy_context(g_egl.dpy, g_egl.ctx);
-  if (g_egl.terminate) g_egl.terminate(g_egl.dpy);
-  g_egl.dpy = NULL;
-}
 
 /* ------------------------------------------------------------------ weights */
 
@@ -140,11 +33,11 @@ static void read_layer(FILE *f, const char *path, Layer *l, int outc, int inc, i
   uint16_t *h = malloc(hbytes);
   l->outc = outc, l->inc = inc, l->k = k;
   l->w = malloc(n * sizeof(float)), l->b = malloc((size_t)outc * sizeof(float));
-  if (!h || !l->w || !l->b) rife_die("out of memory");
+  if (!h || !l->w || !l->b) die("out of memory");
   uint32_t tag = 0;
   if (fread(&tag, 4, 1, f) != 1 || tag != 0x01306B47u || fread(h, 1, hbytes, f) != hbytes ||
       fread(l->b, sizeof(float), (size_t)outc, f) != (size_t)outc)
-    rife_die("%s: truncated weights (is this a RIFE v4.6 flownet.bin?)", path);
+    die("%s: truncated weights (is this a RIFE v4.6 flownet.bin?)", path);
   for (size_t i = 0; i < n; i++) l->w[i] = half_to_float(h[i]);
   free(h);
 }
@@ -153,7 +46,7 @@ static void load_model(const char *dir, Layer *L) {
   char path[1024];
   snprintf(path, sizeof path, "%s/flownet.bin", dir);
   FILE *f = fopen(path, "rb");
-  if (!f) rife_die("cannot open %s", path);
+  if (!f) die("cannot open %s", path);
   for (int bi = 0; bi < N_BLOCKS; bi++) {
     Layer *B = &L[bi * BLOCK_LAYERS];
     int c = BLOCK_C[bi];
@@ -162,21 +55,11 @@ static void load_model(const char *dir, Layer *L) {
     for (int i = 0; i < 8; i++) read_layer(f, path, &B[2 + i], c, c, 3);
     read_layer(f, path, &B[10], 24, c, 4);   /* deconv: 6 channels x PixelShuffle(2) */
   }
-  if (fgetc(f) != EOF) rife_die("%s: unexpected trailing data (is this a RIFE v4.6 flownet.bin?)", path);
+  if (fgetc(f) != EOF) die("%s: unexpected trailing data (is this a RIFE v4.6 flownet.bin?)", path);
   fclose(f);
 }
 
-/* ------------------------------------------------------------------ GL helpers */
-
-static int cdiv(int a, int b) { return (a + b - 1) / b; }
-
-static GLuint make_buffer(size_t bytes, const void *data) {
-  GLuint b;
-  glGenBuffers(1, &b);
-  glBindBuffer(GL_SHADER_STORAGE_BUFFER, b);
-  glBufferData(GL_SHADER_STORAGE_BUFFER, bytes < 16 ? 16 : (GLsizeiptr)bytes, data, GL_DYNAMIC_DRAW);
-  return b;
-}
+/* ------------------------------------------------------------------ pipeline state */
 
 typedef struct {
   GLuint prog;
@@ -190,7 +73,6 @@ typedef struct {
 } Step;
 
 #define MAX_STEPS 256
-#define MAX_PROGS 128
 
 struct Rife {
   int h, w, H, W; /* image and padded size */
@@ -200,54 +82,12 @@ struct Rife {
   Step steps[MAX_STEPS];
   int nsteps;
   GLuint unpack, pack;
-  struct { char *src; GLuint prog; } progs[MAX_PROGS]; /* compiled programs, keyed by their full source */
-  int nprogs;
   int block;  /* IFBlock being built (-1: none), stamped on each added step */
   int timed;  /* number of rife_time_ms() calls */
 };
 
-/* Compile `body` with "#define NAME value" lines for each name/value pair (NULL-terminated). */
-static GLuint get_prog(Rife *r, const char *body, const char *const *defs, const int *vals) {
-  size_t blen = strlen(body), cap = blen + 64 * 32, used = 0;
-  char *src = malloc(cap);
-  if (!src) rife_die("out of memory");
-  used += (size_t)snprintf(src, cap, "#version 430\n#define W %d\n#define H %d\n", r->W, r->H);
-  for (int i = 0; defs[i] && used < cap; i++) used += (size_t)snprintf(src + used, cap - used, "#define %s %d\n", defs[i], vals[i]);
-  if (used + blen + 1 > cap) rife_die("shader source buffer too small");
-  memcpy(src + used, body, blen + 1);
-  for (int i = 0; i < r->nprogs; i++)
-    if (!strcmp(r->progs[i].src, src)) { free(src); return r->progs[i].prog; }
-  GLuint sh = glCreateShader(GL_COMPUTE_SHADER);
-  glShaderSource(sh, 1, (const GLchar *const *)&src, NULL);
-  glCompileShader(sh);
-  GLint ok;
-  glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
-  if (!ok) {
-    char log[4096];
-    glGetShaderInfoLog(sh, sizeof log, NULL, log);
-    rife_die("shader compile failed:\n%s", log);
-  }
-  GLuint prog = glCreateProgram();
-  glAttachShader(prog, sh);
-  glLinkProgram(prog);
-  glGetProgramiv(prog, GL_LINK_STATUS, &ok);
-  if (!ok) {
-    char log[4096];
-    glGetProgramInfoLog(prog, sizeof log, NULL, log);
-    rife_die("shader link failed:\n%s", log);
-  }
-  glDeleteShader(sh);
-  if (r->nprogs >= MAX_PROGS) rife_die("program cache full");
-  r->progs[r->nprogs].src = src;
-  r->progs[r->nprogs++].prog = prog;
-  return prog;
-}
-
-#define DEFS(...) ((const char *const[]){__VA_ARGS__, NULL})
-#define VALS(...) ((const int[]){__VA_ARGS__})
-
 static Step *add_step(Rife *r, const char *name, GLuint prog, unsigned gx, unsigned gy, unsigned gz) {
-  if (r->nsteps >= MAX_STEPS) rife_die("too many steps");
+  if (r->nsteps >= MAX_STEPS) die("too many steps");
   Step *s = &r->steps[r->nsteps++];
   memset(s, 0, sizeof *s);
   s->prog = prog, s->groups[0] = gx, s->groups[1] = gy, s->groups[2] = gz;
@@ -293,71 +133,73 @@ static void add_conv(Rife *r, const char *name, GLuint in, const Layer *l, GLuin
   int oc4 = l->outc / 4, ot = OT;
   while (oc4 % ot) ot /= 2;
   float *wt = pack_conv(l, ic4 * 4);
-  GLuint wbuf = make_buffer((size_t)oc4 * ic4 * 9 * 64, wt), bbuf = make_buffer(l->outc * 4, l->b);
+  GLuint wbuf = gl_buffer((size_t)oc4 * ic4 * 9 * 64, wt), bbuf = gl_buffer(l->outc * 4, l->b);
   free(wt);
-  GLuint prog = get_prog(r, SRC_CONV, DEFS("IC4", "S", "RESID", "HI", "WI", "HO", "WO", "PX", "OT", "LX", "LY"),
-                         VALS(ic4, stride, resid, hi, wi, ho, wo, PX, ot, LX, LY));
+  GLuint prog = gl_program(SRC_CONV, "#define IC4 %d\n#define S %d\n#define RESID %d\n#define HI %d\n#define WI %d\n"
+                           "#define HO %d\n#define WO %d\n#define PX %d\n#define OT %d\n#define LX %d\n#define LY %d\n",
+                           ic4, stride, resid, hi, wi, ho, wo, PX, ot, LX, LY);
   Step *s = add_step(r, name, prog, cdiv(cdiv(wo, PX), LX), cdiv(ho, LY), oc4 / ot);
   s->buf[0] = in, s->buf[1] = wbuf, s->buf[2] = bbuf, s->buf[3] = out;
 }
 
-Rife *rife_new(int h, int w, const char *model_dir) {
-  gl_init();
+static Rife *create(int h, int w, const char *model_dir) {
   Rife *r = calloc(1, sizeof *r);
-  if (!r) rife_die("out of memory");
+  if (!r) die("out of memory");
   r->h = h, r->w = w, r->H = cdiv(h, 32) * 32, r->W = cdiv(w, 32) * 32;
   int H = r->H, W = r->W;
   Layer *L = calloc(N_LAYERS, sizeof(Layer));
-  if (!L) rife_die("out of memory");
+  if (!L) die("out of memory");
   load_model(model_dir, L);
 
-  for (int i = 0; i < 3; i++) r->img[i] = make_buffer((size_t)H * W * 4, NULL);
-  r->out = make_buffer((size_t)H * W * 4, NULL);
+  for (int i = 0; i < 3; i++) r->img[i] = gl_buffer((size_t)H * W * 4, NULL);
+  r->out = gl_buffer((size_t)H * W * 4, NULL);
   r->nbytes = (size_t)h * w * 3;
-  r->raw_in = make_buffer(cdiv((int)r->nbytes, 4) * 4, NULL);
-  r->raw_out = make_buffer((size_t)cdiv(h * w, 4) * 12, NULL);
-  r->unpack = get_prog(r, SRC_UNPACK, DEFS("IW", "IH"), VALS(w, h));
-  r->pack = get_prog(r, SRC_PACK, DEFS("IW", "IH"), VALS(w, h));
+  r->raw_in = gl_buffer(cdiv((int)r->nbytes, 4) * 4, NULL);
+  r->raw_out = gl_buffer((size_t)cdiv(h * w, 4) * 12, NULL);
+  r->unpack = gl_program(SRC_UNPACK, "#define W %d\n#define H %d\n#define IW %d\n#define IH %d\n", W, H, w, h);
+  r->pack = gl_program(SRC_PACK, "#define W %d\n#define H %d\n#define IW %d\n#define IH %d\n", W, H, w, h);
   r->prev = 0, r->last = 1;
-  r->flow = make_buffer((size_t)H * W * 16, NULL);
-  r->mask = make_buffer((size_t)H * W * 4, NULL);
+  r->flow = gl_buffer((size_t)H * W * 16, NULL);
+  r->mask = gl_buffer((size_t)H * W * 4, NULL);
 
   for (int bi = 0; bi < N_BLOCKS; bi++) {
     const Layer *B = &L[bi * BLOCK_LAYERS];
     r->block = bi;
     int s = SCALES[bi], first = bi == 0, hs = H / s, ws = W / s, cin4 = first ? 2 : 3;
-    GLuint xin = make_buffer((size_t)cin4 * hs * ws * 16, NULL);
-    GLuint prep = get_prog(r, SRC_PREP, DEFS("S", "FIRST", "WO", "HO"), VALS(s, first, ws, hs));
+    GLuint xin = gl_buffer((size_t)cin4 * hs * ws * 16, NULL);
+    GLuint prep = gl_program(SRC_PREP, "#define W %d\n#define H %d\n#define S %d\n#define FIRST %d\n#define WO %d\n#define HO %d\n",
+                             W, H, s, first, ws, hs);
     add_step(r, "prep", prep, cdiv(ws, 8), cdiv(hs, 8), 1)->buf[3] = xin;
 
     GLuint cur = xin;
     int ch = hs, cw = ws, c4 = cin4;
     for (int li = 0; li < 2; li++) { /* conv0: two stride-2 convs */
       int oc4 = B[li].outc / 4, oh = ch / 2, ow = cw / 2;
-      GLuint o = make_buffer((size_t)oc4 * oh * ow * 16, NULL);
+      GLuint o = gl_buffer((size_t)oc4 * oh * ow * 16, NULL);
       add_conv(r, li ? "conv0b" : "conv0a", cur, &B[li], o, c4, 2, 0, ch, cw, oh, ow);
       cur = o, ch = oh, cw = ow, c4 = oc4;
     }
-    GLuint pp[2] = {cur, make_buffer((size_t)c4 * ch * cw * 16, NULL)};
+    GLuint pp[2] = {cur, gl_buffer((size_t)c4 * ch * cw * 16, NULL)};
     for (int k = 0; k < 8; k++) /* residual convs ping-pong; 8 is even so the result lands back in pp[0] */
       add_conv(r, "res x8", pp[k % 2], &B[2 + k], pp[(k + 1) % 2], c4, 1, 1, ch, cw, ch, cw);
 
     /* deconv + PixelShuffle -> (flow4, mask) at block input resolution */
     float *dwt = pack_deconv(&B[10]);
-    GLuint tmp = make_buffer((size_t)2 * hs * ws * 16, NULL);
-    GLuint dprog = get_prog(r, SRC_DECONV, DEFS("IC4", "HI", "WI", "HO", "WO"), VALS(c4, ch, cw, hs, ws));
+    GLuint tmp = gl_buffer((size_t)2 * hs * ws * 16, NULL);
+    GLuint dprog = gl_program(SRC_DECONV, "#define IC4 %d\n#define HI %d\n#define WI %d\n#define HO %d\n#define WO %d\n",
+                              c4, ch, cw, hs, ws);
     Step *ds = add_step(r, "deconv", dprog, cdiv(cw, 8), cdiv(ch, 8), 1);
     ds->buf[0] = pp[0];
-    ds->buf[1] = make_buffer((size_t)16 * c4 * B[10].outc * 16, dwt);
-    ds->buf[2] = make_buffer(B[10].outc * 4, B[10].b);
+    ds->buf[1] = gl_buffer((size_t)16 * c4 * B[10].outc * 16, dwt);
+    ds->buf[2] = gl_buffer(B[10].outc * 4, B[10].b);
     ds->buf[3] = tmp;
     free(dwt);
 
-    GLuint uprog = get_prog(r, SRC_UPDATE, DEFS("S", "FIRST"), VALS(s, first));
+    GLuint uprog = gl_program(SRC_UPDATE, "#define W %d\n#define H %d\n#define S %d\n#define FIRST %d\n", W, H, s, first);
     add_step(r, "update", uprog, cdiv(W, 8), cdiv(H, 8), 1)->buf[0] = tmp;
   }
   r->block = -1;
-  GLuint fprog = get_prog(r, SRC_FINAL, (const char *const[]){NULL}, (const int[]){0});
+  GLuint fprog = gl_program(SRC_FINAL, "#define W %d\n#define H %d\n", W, H);
   add_step(r, "final", fprog, cdiv(W, 8), cdiv(H, 8), 1)->buf[3] = r->out;
 
   for (int i = 0; i < N_LAYERS; i++) free(L[i].w), free(L[i].b);
@@ -365,13 +207,12 @@ Rife *rife_new(int h, int w, const char *model_dir) {
   return r;
 }
 
-void rife_free(Rife *r) {
-  for (int i = 0; i < r->nprogs; i++) free(r->progs[i].src);
+static void destroy(Rife *r) {
   free(r);
   gl_shutdown();   /* the GL buffers and programs go away with the context */
 }
 
-const char *rife_backend(const Rife *r) {
+static const char *name(const Rife *r) {
   (void)r;
   return (const char *)glGetString(GL_RENDERER);
 }
@@ -379,7 +220,7 @@ const char *rife_backend(const Rife *r) {
 /* ------------------------------------------------------------------ runtime */
 
 /* Upload the next frame (tight RGB24). Interpolation runs between the last two pushed frames. */
-void rife_push(Rife *r, const uint8_t *rgb) {
+static void push(Rife *r, const uint8_t *rgb) {
   int dst = 3 - r->prev - r->last; /* the spare slot becomes the newest frame */
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, r->raw_in);
   glBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)r->nbytes, rgb);
@@ -414,13 +255,14 @@ static void rife_run(Rife *r, float timestep, int timed) {
 }
 
 /* Interpolated frame between the last two pushed frames, as tight RGB24. */
-void rife_interpolate(Rife *r, float timestep, uint8_t *rgb_out) {
-  if (r->count < 2) rife_die("push two frames first");
+static void interpolate(Rife *r, float timestep, uint8_t *rgb_out) {
+  if (r->count < 2) die("push two frames first");
   rife_run(r, timestep, 0);
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, r->out);
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, r->raw_out);
   glUseProgram(r->pack);
-  glDispatchCompute(cdiv(cdiv(r->h * r->w, 4), 64), 1, 1);
+  int groups = cdiv(cdiv(r->h * r->w, 4), 64);
+  glDispatchCompute(groups < 1024 ? groups : 1024, cdiv(groups, 1024), 1);
   glMemoryBarrier(GL_ALL_BARRIER_BITS);
   glBindBuffer(GL_SHADER_STORAGE_BUFFER, r->raw_out);
   glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, (GLsizeiptr)r->nbytes, rgb_out);
@@ -428,8 +270,8 @@ void rife_interpolate(Rife *r, float timestep, uint8_t *rgb_out) {
 
 /* GPU time of one interpolation between the last two pushed frames: one timer query per step, read back after the
  * last dispatch so that reading them does not stall the pipeline. */
-double rife_time_ms(Rife *r, float timestep) {
-  if (r->count < 2) rife_die("push two frames first");
+static double time_ms(Rife *r, float timestep) {
+  if (r->count < 2) die("push two frames first");
   rife_run(r, timestep, 1);
   double total = 0;
   for (int i = 0; i < r->nsteps; i++) {
@@ -442,7 +284,7 @@ double rife_time_ms(Rife *r, float timestep) {
   return total;
 }
 
-void rife_print_profile(const Rife *r) {
+static void print_profile(const Rife *r) {
   for (int i = 0; i < r->nsteps && r->timed;) {
     const Step *s = &r->steps[i];
     double ms = 0;
@@ -451,3 +293,5 @@ void rife_print_profile(const Rife *r) {
     else printf("  %-11s %7.2f ms\n", s->name, ms / r->timed);
   }
 }
+
+const RifeBackend rife_gl = {gl_init, create, destroy, name, push, interpolate, time_ms, print_profile};
