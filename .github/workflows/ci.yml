@@ -20,6 +20,7 @@ jobs:
           key: models-${{ hashFiles('fetch_models.sh') }}
       - run: ./fetch_models.sh
       - run: make lint
+      - run: make lint CC=clang   # ubuntu-latest ships clang
       # GPU cases are skipped when the runner has no OpenGL 4.3 device
       - run: make -j"$(nproc)" test
       - run: make -j"$(nproc)" sanitize

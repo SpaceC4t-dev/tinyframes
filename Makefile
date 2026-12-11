@@ -6,7 +6,7 @@ B      ?= build
 OUT    ?= .
 WARN   := -Wall -Wextra -Wshadow -Wformat=2 -Wundef -Wpointer-arith -Wcast-align -Wstrict-prototypes
 SAN    := -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer
-INC    := -Isrc/common -Ithird_party
+INC    := -Isrc/common -isystem third_party   # stb: system headers, so lint checks only our code
 # only the cpu.c files are built for AVX2; they check the CPU at run time
 CPU    := -march=x86-64-v3 -fopenmp
 HDRS   := $(wildcard src/*/*.h third_party/*.h)

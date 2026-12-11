@@ -116,6 +116,7 @@ typedef struct {
 #define CONV(...) ((Conv){__VA_ARGS__})
 
 static int imin(int a, int b) { return a < b ? a : b; }
+static int imax(int a, int b) { return a > b ? a : b; }
 
 static Step *add_step(Esrgan *e, GLuint prog, int kind, int gx, int gy, int gz, double flops) {
   if (e->nsteps >= MAX_STEPS) die("too many steps");
@@ -145,7 +146,7 @@ static void add_conv(Esrgan *e, const Layer *l, Conv c) {
    * bands of workgroup rows of at most FLUSH_FLOPS each, with a flush between them. */
   int rows = cdiv(c.h, LY);
   double flops = 2.0 * 9 * 16 * c.ic4 * c.oc4 * c.h * c.w;
-  int nbands = imin(rows, (int)ceil(flops / FLUSH_FLOPS)), band = cdiv(rows, nbands);
+  int nbands = imin(rows, imax(1, (int)ceil(flops / FLUSH_FLOPS))), band = cdiv(rows, nbands);
   for (int r0 = 0; r0 < rows; r0 += band) {
     int n = imin(band, rows - r0);
     Step *s = add_step(e, prog, c.h > e->nh ? K_CONV_HR : K_CONV, cdiv(cdiv(c.w, PX), LX), n, c.oc4 / ot,
