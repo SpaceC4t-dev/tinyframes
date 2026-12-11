@@ -151,6 +151,40 @@ static void add_conv(Rife *r, const char *name, GLuint in, const Layer *l, GLuin
   s->buf[0] = in, s->buf[1] = wbuf, s->buf[2] = bbuf, s->buf[3] = out;
 }
 
+/* A residual conv (3x3, stride 1, c -> c, + input, LeakyReLU) as Winograd F(4x4, 3x3): input transform into V, a
+ * batched GEMM over the 36 transformed positions into M, output transform with bias, residual and activation. The
+ * weights are transformed on the GPU. */
+enum { WINO_LX = 64, WINO_OT = 16 };
+
+static void add_wino_res(Rife *r, GLuint in, const Layer *l, GLuint out, int c4, int h, int w, GLuint V, GLuint M) {
+  int ntx = cdiv(w, 4), ntiles = ntx * cdiv(h, 4);
+  GLuint wbuf = gl_buffer((size_t)36 * c4 * c4 * 64, NULL);
+  GLuint raw = gl_buffer((size_t)l->outc * l->inc * 9 * sizeof(float), l->w);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, raw);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, wbuf);
+  glUseProgram(gl_program(SRC_WINO_WEIGHTS, "#define OC %d\n#define IC %d\n#define OC4 %d\n#define IC4 %d\n",
+                          l->outc, l->inc, c4, c4));
+  glDispatchCompute(cdiv(c4 * c4 * 16, 64), 1, 1);
+  glMemoryBarrier(GL_ALL_BARRIER_BITS);
+  glDeleteBuffers(1, &raw);
+  GLuint bbuf = gl_buffer(l->outc * 4, l->b);
+
+  GLuint iprog = gl_program(SRC_WINO_IN, "#define HI %d\n#define WI %d\n#define ICO 0\n#define VO 0\n#define VS %d\n"
+                            "#define NTX %d\n#define NTILES %d\n", h, w, c4, ntx, ntiles);
+  Step *s = add_step(r, "res x8", iprog, cdiv(ntiles, 32), c4, 1, 0.0);
+  s->buf[0] = in, s->buf[3] = V;
+  int ot = WINO_OT;
+  while (c4 % ot) ot /= 2;
+  GLuint gprog = gl_program(SRC_WINO_GEMM, "#define IC4 %d\n#define OC4 %d\n#define VS %d\n#define NTILES %d\n"
+                            "#define PT 1\n#define OT %d\n#define LX %d\n", c4, c4, c4, ntiles, ot, WINO_LX);
+  s = add_step(r, "res x8", gprog, cdiv(ntiles, WINO_LX), 1, 36 * (c4 / ot), 2.0 * 36 * 16 * c4 * c4 * ntiles);
+  s->buf[0] = V, s->buf[1] = wbuf, s->buf[3] = M;
+  GLuint oprog = gl_program(SRC_WINO_OUT, "#define HI %d\n#define WI %d\n#define OC4 %d\n#define NTX %d\n"
+                            "#define NTILES %d\n", h, w, c4, ntx, ntiles);
+  s = add_step(r, "res x8", oprog, cdiv(ntiles, 32), c4, 1, 0.0);
+  s->buf[0] = M, s->buf[1] = in, s->buf[2] = bbuf, s->buf[3] = out;
+}
+
 static Rife *create(int h, int w, const char *model_dir, int uhd) {
   Rife *r = calloc(1, sizeof *r);
   if (!r) die("out of memory");
@@ -196,8 +230,17 @@ static Rife *create(int h, int w, const char *model_dir, int uhd) {
       cur = o, ch = oh, cw = ow, c4 = oc4;
     }
     GLuint pp[2] = {cur, gl_buffer((size_t)c4 * ch * cw * 16, NULL)};
+    /* Winograd pays off from 96 channels (blocks 0-2); at 64 (block 3) its transforms cost more than they save, and
+     * below 16 tiles (tiny frames) there is too little work to fill the GPU */
+    int wino = c4 >= 24 && cdiv(cw, 4) * cdiv(ch, 4) >= 16;
+    GLuint V = 0, M = 0;
+    if (wino) {
+      size_t nt = (size_t)cdiv(cw, 4) * cdiv(ch, 4);
+      V = gl_buffer(36 * c4 * nt * 16, NULL), M = gl_buffer(36 * c4 * nt * 16, NULL);
+    }
     for (int k = 0; k < 8; k++) /* residual convs ping-pong; 8 is even so the result lands back in pp[0] */
-      add_conv(r, "res x8", pp[k % 2], &B[2 + k], pp[(k + 1) % 2], c4, 1, 1, ch, cw, ch, cw);
+      if (wino) add_wino_res(r, pp[k % 2], &B[2 + k], pp[(k + 1) % 2], c4, ch, cw, V, M);
+      else add_conv(r, "res x8", pp[k % 2], &B[2 + k], pp[(k + 1) % 2], c4, 1, 1, ch, cw, ch, cw);
 
     /* deconv + PixelShuffle -> (flow4, mask) at block input resolution */
     float *dwt = pack_deconv(&B[10]);

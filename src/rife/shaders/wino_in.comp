@@ -1,0 +1,61 @@
+// Same as src/esrgan/shaders/wino_in.comp (each tool embeds only its own shader directory).
+// Winograd F(4x4, 3x3) input transform: 6x6 overlapping input tiles (stride 4) -> V[36][VS][NTILES] (vec4).
+// 6 threads per tile (local_size_y = 6) over 32 tiles (local_size_x = 32) via shared memory to keep VGPRs low.
+layout(local_size_x = 32, local_size_y = 6, local_size_z = 1) in;
+layout(std430, binding = 0) readonly buffer In   { vec4 inp[]; };
+layout(std430, binding = 3) writeonly buffer Out { vec4 vout[]; };
+
+shared vec4 smem[32][6][7];
+
+void wino_bt(vec4 d0, vec4 d1, vec4 d2, vec4 d3, vec4 d4, vec4 d5,
+             out vec4 r0, out vec4 r1, out vec4 r2, out vec4 r3, out vec4 r4, out vec4 r5) {
+  vec4 t0 = d4 - 4.0 * d2;
+  vec4 t1 = d3 - 4.0 * d1;
+  vec4 t2 = d4 - d2;
+  vec4 t3 = 2.0 * (d3 - d1);
+  r0 = 4.0 * d0 - 5.0 * d2 + d4;
+  r1 = t0 + t1;
+  r2 = t0 - t1;
+  r3 = t2 + t3;
+  r4 = t2 - t3;
+  r5 = 4.0 * d1 - 5.0 * d3 + d5;
+}
+
+void main() {
+  int lx = int(gl_LocalInvocationID.x);
+  int k6 = int(gl_LocalInvocationID.y);
+  int tile = int(gl_WorkGroupID.x) * 32 + lx;
+  int ic = int(gl_WorkGroupID.y);
+
+  if (tile < NTILES) {
+    int tx = tile % NTX, ty = tile / NTX;
+    int ix = tx * 4 - 1 + k6;
+    int iy0 = ty * 4 - 1;
+    int base = (ICO + ic) * HI;
+    bool xok = ix >= 0 && ix < WI;
+    vec4 d0 = (xok && iy0 + 0 >= 0 && iy0 + 0 < HI) ? inp[(base + iy0 + 0) * WI + ix] : vec4(0.0);
+    vec4 d1 = (xok && iy0 + 1 >= 0 && iy0 + 1 < HI) ? inp[(base + iy0 + 1) * WI + ix] : vec4(0.0);
+    vec4 d2 = (xok && iy0 + 2 >= 0 && iy0 + 2 < HI) ? inp[(base + iy0 + 2) * WI + ix] : vec4(0.0);
+    vec4 d3 = (xok && iy0 + 3 >= 0 && iy0 + 3 < HI) ? inp[(base + iy0 + 3) * WI + ix] : vec4(0.0);
+    vec4 d4 = (xok && iy0 + 4 >= 0 && iy0 + 4 < HI) ? inp[(base + iy0 + 4) * WI + ix] : vec4(0.0);
+    vec4 d5 = (xok && iy0 + 5 >= 0 && iy0 + 5 < HI) ? inp[(base + iy0 + 5) * WI + ix] : vec4(0.0);
+    wino_bt(d0, d1, d2, d3, d4, d5,
+            smem[lx][0][k6], smem[lx][1][k6], smem[lx][2][k6],
+            smem[lx][3][k6], smem[lx][4][k6], smem[lx][5][k6]);
+  }
+  barrier();
+
+  if (tile >= NTILES) return;
+  vec4 v0, v1, v2, v3, v4, v5;
+  wino_bt(smem[lx][k6][0], smem[lx][k6][1], smem[lx][k6][2],
+          smem[lx][k6][3], smem[lx][k6][4], smem[lx][k6][5],
+          v0, v1, v2, v3, v4, v5);
+  int voff = (VO + ic) * NTILES + tile;
+  int vstride = VS * NTILES;
+  vout[(k6 * 6 + 0) * vstride + voff] = v0;
+  vout[(k6 * 6 + 1) * vstride + voff] = v1;
+  vout[(k6 * 6 + 2) * vstride + voff] = v2;
+  vout[(k6 * 6 + 3) * vstride + voff] = v3;
+  vout[(k6 * 6 + 4) * vstride + voff] = v4;
+  vout[(k6 * 6 + 5) * vstride + voff] = v5;
+}
