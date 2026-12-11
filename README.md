@@ -22,7 +22,7 @@ make test
 ./tinyesrgan -i input.jpg -o output.png
 ```
 
-JPEG EXIF orientation is ignored: rotate such photos before processing.
+JPEG EXIF orientation is applied on reading, so photos come out upright (the output carries no orientation tag).
 
 ## Layout
 

@@ -69,6 +69,9 @@ rejects "rejects unknown options"           "bad argument"          $B/fake -q 1
 rejects "rejects no arguments"              "Usage"                 $B/fake
 rejects "rejects mismatched frame sizes"    "frame sizes differ"    $B/fake -0 tests/data/tiny0.png -1 tests/data/frame1.png -o "$T/e.png"
 rejects "rejects a missing GPU id"          "no such GPU"           $B/fake -g 7 -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/e.png"
+$B/fake -0 tests/data/exif/o6.jpg -1 tests/data/exif/o6.jpg -o "$T/exif.png" >/dev/null 2>&1
+$B/fake -0 tests/data/exif/o6_upright.png -1 tests/data/exif/o6_upright.png -o "$T/exif_ref.png" >/dev/null 2>&1
+check "JPEG EXIF orientation is applied" $PNGDIFF "$T/exif.png" "$T/exif_ref.png" 4
 check "-u is accepted" $B/fake -u -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/u.png"
 check "-h exits 0" $BIN -h
 

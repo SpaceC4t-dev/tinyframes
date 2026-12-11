@@ -32,6 +32,13 @@ for s in 2 3; do check "-s $s" $B/fake -s $s -i tests/data/tiny0.png -o "$T/s$s.
 check "jpg output" $B/fake -i tests/data/tiny0.png -o "$T/a.jpg"
 check "jpg input" $B/fake -i "$T/a.jpg" -o "$T/b.png"
 colortype() { od -An -tu1 -j25 -N1 "$1" | tr -d ' '; }   # PNG header: 2 = RGB, 6 = RGBA
+# EXIF orientation: oN.jpg is stored with orientation N, oN_upright.png is it turned upright by PIL (JPEG decoders differ
+# by a few levels; a wrong orientation is off by up to 255)
+for o in 1 2 3 4 5 6 7 8; do
+  $B/fake -i tests/data/exif/o$o.jpg -o "$T/exif$o.png" >/dev/null 2>&1
+  $B/fake -i tests/data/exif/o${o}_upright.png -o "$T/exif${o}_ref.png" >/dev/null 2>&1
+  check "EXIF orientation $o" $PNGDIFF "$T/exif$o.png" "$T/exif${o}_ref.png" 4
+done
 check "transparent input" $B/fake -i tests/data/alpha.png -o "$T/alpha.png"
 [ "$(colortype "$T/alpha.png")" = 6 ] && ok "transparency is kept" || bad "transparency is kept" "color type $(colortype "$T/alpha.png")"
 check "transparent input with -s 2" $B/fake -s 2 -i tests/data/alpha.png -o "$T/alpha2.png"

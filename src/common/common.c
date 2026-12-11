@@ -147,10 +147,79 @@ char *exe_relative(const char *name) {
 
 /* ------------------------------------------------------------------ images */
 
-uint8_t *load_rgb(const char *path, int *w, int *h) {
-  int c;
-  return stbi_load(path, w, h, &c, 3);
+/* EXIF orientation of a JPEG (1-8, 1 = upright), or 1 if it has none or is not a JPEG. Reads the APP1 "Exif" segment's
+ * first IFD for tag 0x0112. */
+static int jpeg_orientation(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return 1;
+  uint8_t b[65536];
+  size_t n = fread(b, 1, sizeof b, f);
+  fclose(f);
+  if (n < 4 || b[0] != 0xFF || b[1] != 0xD8) return 1;
+  for (size_t p = 2; p + 4 <= n && b[p] == 0xFF;) {
+    int marker = b[p + 1];
+    size_t len = (size_t)b[p + 2] << 8 | b[p + 3];   /* includes the 2 length bytes */
+    if (marker == 0xDA || len < 2) break;            /* start of scan: no more metadata */
+    if (marker == 0xE1 && len >= 8 && p + 2 + len <= n && !memcmp(b + p + 4, "Exif\0\0", 6)) {
+      const uint8_t *t = b + p + 10;   /* TIFF header */
+      size_t tn = len - 8;
+      if (tn < 8) return 1;
+      int le = t[0] == 'I';
+      #define U16(o) (le ? t[o] | t[(o) + 1] << 8 : t[o] << 8 | t[(o) + 1])
+      #define U32(o) (le ? (uint32_t)t[o] | (uint32_t)t[(o) + 1] << 8 | (uint32_t)t[(o) + 2] << 16 | (uint32_t)t[(o) + 3] << 24 \
+                         : (uint32_t)t[o] << 24 | (uint32_t)t[(o) + 1] << 16 | (uint32_t)t[(o) + 2] << 8 | (uint32_t)t[(o) + 3])
+      size_t ifd = U32(4);
+      if (ifd > tn - 2) return 1;   /* no wraparound: tn >= 8 */
+      int entries = U16(ifd);
+      for (int i = 0; i < entries && 12 * (size_t)(i + 1) <= tn - ifd - 2; i++) {
+        size_t e = ifd + 2 + 12 * (size_t)i;
+        if (U16(e) == 0x0112) {
+          int v = U16(e + 8);
+          return v >= 1 && v <= 8 ? v : 1;
+        }
+      }
+      #undef U16
+      #undef U32
+      return 1;
+    }
+    p += 2 + len;
+  }
+  return 1;
 }
+
+/* Apply EXIF orientation o to a w x h image of c bytes per pixel, so that it displays upright; swaps *w and *h for the
+ * orientations that rotate by 90 degrees. Returns the new image and frees the old one. */
+static uint8_t *orient(uint8_t *px, int *w, int *h, int c, int o) {
+  if (o <= 1) return px;
+  int W = *w, H = *h, swap = o >= 5, ow = swap ? H : W, oh = swap ? W : H;
+  uint8_t *out = xmalloc_c((size_t)W * H * c);
+  for (int y = 0; y < oh; y++)
+    for (int x = 0; x < ow; x++) {
+      int sx, sy;   /* source pixel of output (x, y) */
+      switch (o) {
+        case 2: sx = W - 1 - x, sy = y; break;           /* mirrored */
+        case 3: sx = W - 1 - x, sy = H - 1 - y; break;   /* rotated 180 */
+        case 4: sx = x, sy = H - 1 - y; break;           /* mirrored vertically */
+        case 5: sx = y, sy = x; break;                   /* transposed */
+        case 6: sx = y, sy = H - 1 - x; break;           /* stored rotated 90 counterclockwise: turn clockwise */
+        case 7: sx = W - 1 - y, sy = H - 1 - x; break;   /* transversed */
+        default: sx = W - 1 - y, sy = x; break;          /* 8: stored rotated 90 clockwise: turn counterclockwise */
+      }
+      memcpy(out + ((size_t)y * ow + x) * c, px + ((size_t)sy * W + sx) * c, (size_t)c);
+    }
+  free(px);
+  *w = ow, *h = oh;
+  return out;
+}
+
+/* stbi_load, then turned upright by the JPEG's EXIF orientation */
+static uint8_t *load_upright(const char *path, int *w, int *h, int c) {
+  int n;
+  uint8_t *px = stbi_load(path, w, h, &n, c);
+  return px ? orient(px, w, h, c, jpeg_orientation(path)) : NULL;
+}
+
+uint8_t *load_rgb(const char *path, int *w, int *h) { return load_upright(path, w, h, 3); }
 
 const char *image_error(const char *path) {
   FILE *f = fopen(path, "rb");
@@ -166,8 +235,7 @@ const char *image_error(const char *path) {
 
 uint8_t *load_rgb_alpha(const char *path, int *w, int *h, uint8_t **alpha) {
   *alpha = NULL;
-  int c;
-  uint8_t *px = stbi_load(path, w, h, &c, 4);
+  uint8_t *px = load_upright(path, w, h, 4);
   if (!px) return NULL;
   size_t n = (size_t)*w * *h;
   int transparent = 0;
