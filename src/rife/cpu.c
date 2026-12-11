@@ -16,6 +16,7 @@
  * Persistent workspaces, pre-reordered weights, no external dependencies.
  */
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1461,7 +1462,7 @@ static Rife *cpu_create(int ih, int iw, const char *model_dir, int uhd) {
   char path[1024];
   snprintf(path, sizeof path, "%s/flownet.bin", model_dir);
   FILE *f = fopen(path, "rb");
-  if (!f) die("cannot open %s", path);
+  if (!f) die("cannot open %s: %s (./fetch_models.sh downloads the models)", path, strerror(errno));
   for (int b = 0; b < NBLK; b++) n->blk[b] = ifblock_load(f, BLK_CIN[b], BLK_C[b], path);
   if (fgetc(f) != EOF) die_model("unexpected trailing data", path);
   fclose(f);

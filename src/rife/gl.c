@@ -1,5 +1,6 @@
 /* RIFE v4.6 on OpenGL 4.3 compute shaders: the GL backend of rife.h. The GLSL lives in shaders/ (embedded at build
  * time as shaders.h). */
+#include <errno.h>
 #include <math.h>
 
 #include "common.h"
@@ -46,7 +47,7 @@ static void load_model(const char *dir, Layer *L) {
   char path[1024];
   snprintf(path, sizeof path, "%s/flownet.bin", dir);
   FILE *f = fopen(path, "rb");
-  if (!f) die("cannot open %s", path);
+  if (!f) die("cannot open %s: %s (./fetch_models.sh downloads the models)", path, strerror(errno));
   for (int bi = 0; bi < N_BLOCKS; bi++) {
     Layer *B = &L[bi * BLOCK_LAYERS];
     int c = BLOCK_C[bi];

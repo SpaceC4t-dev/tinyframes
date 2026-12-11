@@ -152,6 +152,18 @@ uint8_t *load_rgb(const char *path, int *w, int *h) {
   return stbi_load(path, w, h, &c, 3);
 }
 
+const char *image_error(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return strerror(errno);
+  fclose(f);
+  const char *r = stbi_failure_reason();   /* per thread */
+  if (r && !strcmp(r, "unknown image type")) return "not a PNG or JPEG image";
+  if (r && !strcmp(r, "outofmem")) return "out of memory";
+  if (r && (!strcmp(r, "too large") || !strcmp(r, "Image too large to decode"))) return "image too large";
+  if (r && !strcmp(r, "outofdata")) return "truncated image";
+  return "damaged or unsupported image";   /* stb's other reasons are terse codes such as "bad huffman code" */
+}
+
 uint8_t *load_rgb_alpha(const char *path, int *w, int *h, uint8_t **alpha) {
   *alpha = NULL;
   int c;

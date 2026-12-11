@@ -56,6 +56,8 @@ const char *path_ext(const char *path);             /* "png", "jpg" (also for .j
 uint8_t *load_rgb(const char *path, int *w, int *h);   /* NULL on failure; free() it */
 /* Like load_rgb(), and *alpha gets the w * h alpha channel if the image has any transparency, else NULL. */
 uint8_t *load_rgb_alpha(const char *path, int *w, int *h, uint8_t **alpha);
+/* Why the last load_rgb() or load_rgb_alpha() of `path` on this thread failed, e.g. "not a PNG or JPEG image". */
+const char *image_error(const char *path);
 
 /* ---- saver: threads that encode or copy output files ---- */
 typedef struct {

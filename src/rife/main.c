@@ -47,8 +47,10 @@ static int cmp_d(const void *a, const void *b) { return (*(const double *)a > *(
 
 static void run_pair(const Options *o) {
   int w, h, w1, h1;
-  uint8_t *a = load_rgb(o->in0, &w, &h), *b = load_rgb(o->in1, &w1, &h1);
-  if (!a || !b) die("cannot read %s", a ? o->in1 : o->in0);
+  uint8_t *a = load_rgb(o->in0, &w, &h);
+  if (!a) die("cannot read %s: %s", o->in0, image_error(o->in0));
+  uint8_t *b = load_rgb(o->in1, &w1, &h1);
+  if (!b) die("cannot read %s: %s", o->in1, image_error(o->in1));
   if (w != w1 || h != h1) die("frame sizes differ: %dx%d vs %dx%d", w, h, w1, h1);
   if (!path_ext(o->out)) die("output must end in .png or .jpg: %s", o->out);
 
@@ -91,7 +93,7 @@ static void *loader_main(void *p) {
     int w, h;
     uint8_t *rgb = load_rgb(l->paths[i], &w, &h);
     if (!rgb) {
-      l->error = fmt_alloc("cannot read %s", l->paths[i]);
+      l->error = fmt_alloc("cannot read %s: %s", l->paths[i], image_error(l->paths[i]));
       break;
     }
     if (w != l->w || h != l->h) {
@@ -112,7 +114,7 @@ static void run_dir(const Options *o) {
   int total = o->numframe ? o->numframe : 2 * n;
   Loader l = {.paths = src, .n = n};
   uint8_t *first = load_rgb(src[0], &l.w, &l.h);
-  if (!first) die("cannot read %s", src[0]);
+  if (!first) die("cannot read %s: %s", src[0], image_error(src[0]));
   free(first);
   make_dirs(o->out);
   if (same_file(o->indir, o->out)) die("input and output directory are the same: outputs would overwrite inputs");

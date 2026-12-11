@@ -10,7 +10,7 @@ static const char USAGE[] =
     "Usage: tinyesrgan -i infile -o outfile [options]...\n"
     "       tinyesrgan -i indir -o outdir [options]...\n\n"
     "  -h                   show this help\n"
-    "  -v                   verbose output\n"
+    "  -v                   verbose output (with the GPU: also GPU time per kind of shader)\n"
     "  -i input-path        input image path (jpg/png) or directory\n"
     "  -o output-path       output image path (jpg/png) or directory\n"
     "  -s scale             upscale ratio (2, 3, 4. default=4)\n"
@@ -31,6 +31,7 @@ typedef struct {
   char *src, *dst;
   uint8_t *rgb;   /* NULL if src could not be read */
   uint8_t *alpha; /* NULL if the image is opaque */
+  const char *why; /* why it could not be read */
   int w, h;
 } Image;
 
@@ -45,6 +46,7 @@ static void *loader_main(void *p) {
   for (int i = 0; i < l->n; i++) {
     Image *im = &l->images[i];
     im->rgb = load_rgb_alpha(im->src, &im->w, &im->h, &im->alpha);
+    if (!im->rgb) im->why = image_error(im->src);
     q_push(&l->q, im);
   }
   q_close(&l->q);
@@ -186,7 +188,7 @@ int main(int argc, char **argv) {
   for (Image *im; (im = q_pop(&l.q)) != NULL;) {
     done++;
     if (!im->rgb) {   /* report it and carry on with the rest */
-      fprintf(stderr, "cannot read %s\n", im->src);
+      fprintf(stderr, "cannot read %s: %s\n", im->src, im->why);
       failed++;
       continue;
     }

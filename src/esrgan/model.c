@@ -1,3 +1,4 @@
+#include <errno.h>
 #include <math.h>
 
 #include "common.h"
@@ -54,7 +55,7 @@ void model_load(Model *m, const char *model_dir, const char *name, int tile) {
 
   char *path = fmt_alloc("%s/%s.bin", model_dir, MODELS[k].file);
   FILE *f = fopen(path, "rb");
-  if (!f) die("cannot open %s", path);
+  if (!f) die("cannot open %s: %s (./fetch_models.sh downloads the models)", path, strerror(errno));
   if (!m->blocks) {   /* SRVGG: 17 x (conv, PReLU), then the 48-channel conv */
     for (int i = 0; i < SRVGG_CONVS - 1; i++) {
       Weights *l = read_conv(m, f, path, 64, i ? 64 : 3);
