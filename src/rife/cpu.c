@@ -1012,15 +1012,6 @@ static void wino_conv_res(const IFBlock *B, const float *U, const float *bias, f
 
 #define TAG_FP16  0x01306B47
 
-static float fp16_to_f32(uint16_t h) {
-  int s = (h >> 15) & 1;
-  int e = (h >> 10) & 0x1F;
-  int m = h & 0x3FF;
-  if (e == 0) return s ? -0.0f : 0.0f;
-  if (e == 31) return s ? -INFINITY : INFINITY;
-  e = e - 15 + 127;
-  return (float)((s ? -1 : 1) * (1.0 + m / 1024.0) * ldexp(1.0, e - 127));
-}
 
 
 static void die_model(const char *what, const char *path) {
@@ -1035,7 +1026,7 @@ static float *read_weights(FILE *f, size_t n, const char *path) {
   uint16_t *h = (uint16_t *)xmalloc(bytes);
   if (fread(h, 1, bytes, f) != bytes) die_model("truncated file", path);
   float *w = (float *)xalloc64(n * sizeof(float));
-  for (size_t k = 0; k < n; k++) w[k] = fp16_to_f32(h[k]);
+  for (size_t k = 0; k < n; k++) w[k] = half_to_float(h[k]);
   free(h);
   return w;
 }

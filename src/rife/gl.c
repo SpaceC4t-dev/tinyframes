@@ -23,12 +23,6 @@ static const int BLOCK_C[N_BLOCKS] = {192, 128, 96, 64};   /* IFBlock width */
 static const int BLOCK_CIN[N_BLOCKS] = {7, 12, 12, 12};    /* input channels */
 static const int SCALES[N_BLOCKS] = {8, 4, 2, 1};          /* input downscale (x2 in UHD mode) */
 
-static float half_to_float(uint16_t h) {
-  int e = (h >> 10) & 31, m = h & 1023;
-  float f = e == 0 ? ldexpf((float)m, -24) : e == 31 ? (m ? NAN : INFINITY) : ldexpf((float)(m | 1024), e - 25);
-  return (h >> 15) ? -f : f;
-}
-
 static void read_layer(FILE *f, const char *path, Layer *l, int outc, int inc, int k) {
   size_t n = (size_t)outc * inc * k * k, hbytes = (n * 2 + 3) / 4 * 4;
   uint16_t *h = malloc(hbytes);

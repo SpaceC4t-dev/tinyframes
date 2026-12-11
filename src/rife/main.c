@@ -45,12 +45,31 @@ static const RifeBackend *open_backend(const Options *o) {
 
 static int cmp_d(const void *a, const void *b) { return (*(const double *)a > *(const double *)b) - (*(const double *)a < *(const double *)b); }
 
+typedef struct {
+  const char *path;
+  uint8_t *rgb;
+  const char *why;   /* why it could not be read */
+  int w, h;
+} Input;
+
+static void *read_input(void *p) {
+  Input *in = p;
+  in->rgb = load_rgb(in->path, &in->w, &in->h);
+  if (!in->rgb) in->why = image_error(in->path);   /* on this thread: stb keeps the reason per thread */
+  return NULL;
+}
+
 static void run_pair(const Options *o) {
-  int w, h, w1, h1;
-  uint8_t *a = load_rgb(o->in0, &w, &h);
-  if (!a) die("cannot read %s: %s", o->in0, image_error(o->in0));
-  uint8_t *b = load_rgb(o->in1, &w1, &h1);
-  if (!b) die("cannot read %s: %s", o->in1, image_error(o->in1));
+  /* decode both frames at once: a 720p PNG takes about 25 ms */
+  Input in[2] = {{.path = o->in0}, {.path = o->in1}};
+  pthread_t t;
+  int threaded = pthread_create(&t, NULL, read_input, &in[1]) == 0;
+  read_input(&in[0]);
+  if (threaded) pthread_join(t, NULL); else read_input(&in[1]);
+  for (int i = 0; i < 2; i++)
+    if (!in[i].rgb) die("cannot read %s: %s", in[i].path, in[i].why);
+  uint8_t *a = in[0].rgb, *b = in[1].rgb;
+  int w = in[0].w, h = in[0].h, w1 = in[1].w, h1 = in[1].h;
   if (w != w1 || h != h1) die("frame sizes differ: %dx%d vs %dx%d", w, h, w1, h1);
   if (!path_ext(o->out)) die("output must end in .png or .jpg: %s", o->out);
 

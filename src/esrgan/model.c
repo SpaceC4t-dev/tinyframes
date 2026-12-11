@@ -12,11 +12,6 @@ static const struct { const char *name, *file; int blocks, tile, pad; } MODELS[]
   {"realesrgan-x4plus-anime", "realesrgan-x4plus-anime", 6, 256, 10},
 };
 
-static float half_to_float(uint16_t h) {
-  int e = (h >> 10) & 31, m = h & 1023;
-  float f = e == 0 ? ldexpf((float)m, -24) : e == 31 ? (m ? NAN : INFINITY) : ldexpf((float)(m | 1024), e - 25);
-  return (h >> 15) ? -f : f;
-}
 
 static void read_exact(FILE *f, void *dst, size_t bytes, const char *path) {
   if (fread(dst, 1, bytes, f) != bytes) die("%s: truncated weights", path);

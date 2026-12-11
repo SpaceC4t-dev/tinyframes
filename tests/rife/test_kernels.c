@@ -60,15 +60,20 @@ static int border_is_zero(const Tensor *t) {
 }
 
 static void test_fp16(void) {
-  printf("fp16_to_f32\n");
-  CHECK(fp16_to_f32(0x0000) == 0.0f, "zero");
-  CHECK(fp16_to_f32(0x3C00) == 1.0f, "one");
-  CHECK(fp16_to_f32(0xC000) == -2.0f, "minus two");
-  CHECK(fp16_to_f32(0x3800) == 0.5f, "half");
-  CHECK(fabsf(fp16_to_f32(0x3555) - 0.33325195f) < 1e-7f, "1/3 rounded");
-  CHECK(fp16_to_f32(0x7BFF) == 65504.0f, "max normal");
-  CHECK(isinf(fp16_to_f32(0x7C00)) && fp16_to_f32(0x7C00) > 0, "+inf");
-  CHECK(isinf(fp16_to_f32(0xFC00)) && fp16_to_f32(0xFC00) < 0, "-inf");
+  printf("half_to_float\n");
+  CHECK(half_to_float(0x0000) == 0.0f, "zero");
+  CHECK(half_to_float(0x3C00) == 1.0f, "one");
+  CHECK(half_to_float(0xC000) == -2.0f, "minus two");
+  CHECK(half_to_float(0x3800) == 0.5f, "half");
+  CHECK(fabsf(half_to_float(0x3555) - 0.33325195f) < 1e-7f, "1/3 rounded");
+  CHECK(half_to_float(0x7BFF) == 65504.0f, "max normal");
+  CHECK(isinf(half_to_float(0x7C00)) && half_to_float(0x7C00) > 0, "+inf");
+  CHECK(isinf(half_to_float(0xFC00)) && half_to_float(0xFC00) < 0, "-inf");
+  CHECK(half_to_float(0x0001) == ldexpf(1.0f, -24), "smallest subnormal");
+  CHECK(half_to_float(0x03FF) == ldexpf(1023.0f, -24), "largest subnormal");
+  CHECK(half_to_float(0x8200) == -ldexpf(512.0f, -24), "negative subnormal");
+  CHECK(half_to_float(0x8000) == 0.0f && signbit(half_to_float(0x8000)), "minus zero");
+  CHECK(isnan(half_to_float(0x7E00)), "NaN");
 }
 
 static void test_interp(void) {

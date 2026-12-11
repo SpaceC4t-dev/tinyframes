@@ -78,10 +78,10 @@ One image including setup, Ryzen 5 PRO 4650U (6 threads) and its Radeon iGPU:
 
 | model | input | GPU | CPU |
 |---|---|---|---|
-| animevideov3 | 320x180 | 0.20 s | 0.13 s |
-| animevideov3 | 640x480 | 0.70 s | 0.56 s |
-| x4plus-anime | 128x128 | 0.32 s | 0.39 s |
-| x4plus | 128x128 | 0.87 s | 1.25 s |
+| animevideov3 | 320x180 | 0.20 s | 0.12 s |
+| animevideov3 | 640x480 | 0.69 s | 0.56 s |
+| x4plus-anime | 128x128 | 0.30 s | 0.38 s |
+| x4plus | 128x128 | 0.73 s | 1.15 s |
 
 At 256x256, x4plus takes 2.8 s on the GPU; of the 2.1 s of GPU time, the Winograd GEMM is about half and its input and
 output transforms about a fifth each.

@@ -69,6 +69,26 @@ static inline double now_s(void) {
 
 void *xmalloc_c(size_t bytes);
 
+/* IEEE half to float, exact (subnormals too): the models store their weights as fp16. Bit operations only, about 50x
+ * faster than through ldexpf(). */
+static inline float half_to_float(uint16_t h) {
+  uint32_t s = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 31, m = h & 1023, u;
+  if (e == 31) {
+    u = s | 0x7F800000u | (m << 13);   /* infinity, NaN */
+  } else if (e) {
+    u = s | ((e + 112) << 23) | (m << 13);
+  } else if (!m) {
+    u = s;
+  } else {   /* subnormal: m * 2^-24, normalized */
+    uint32_t k = 0;
+    while (!(m & 1024)) m <<= 1, k++;
+    u = s | ((113 - k) << 23) | ((m & 1023) << 13);
+  }
+  float f;
+  memcpy(&f, &u, sizeof f);
+  return f;
+}
+
 /* 64-byte aligned memory for the AVX2 code, uninitialized; release it with free64(), never free(). Not
  * aligned_alloc(), which Windows lacks; a mismatched free() shows up as a bad free under AddressSanitizer. */
 static inline void *xalloc64(size_t bytes) {
