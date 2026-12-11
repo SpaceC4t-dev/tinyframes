@@ -2,8 +2,9 @@
 # End-to-end checks of the command line tool. Run by `make test`. The part that needs the model (./fetch_models.sh) is
 # skipped without it.
 #
-# The golden images matched the PyTorch RIFE v4.6 reference within 1 uint8 level, which is also the tolerance here: the
-# CPU Winograd tile choice depends on cache sizes and GL drivers differ in the last bit.
+# The golden images matched the PyTorch RIFE v4.6 reference (tests/rife/reference.py, also run here when torch is
+# installed) within 1 uint8 level, which is also the tolerance here: the CPU Winograd tile choice depends on cache
+# sizes and GL drivers differ in the last bit.
 cd "$(dirname "$0")/../.." || exit 2
 B=${BUILD:-build/rife}
 BIN=${BIN:-./tinyrife}
@@ -97,6 +98,16 @@ backend() { # name, -g value
 }
 
 backend cpu -1
+# the PyTorch reference (optional: needs torch, numpy and Pillow)
+PYTHON=${PYTHON:-python3}
+if $PYTHON -c "import torch, numpy, PIL" >/dev/null 2>&1; then
+  for c in "frames 0.5 frame0 frame1 1" "odd 0.3 odd0 odd1 1" "uhd 0.5 odd0 odd1 0.5"; do
+    set -- $c
+    if $PYTHON tests/rife/reference.py "$MODEL" tests/data/$3.png tests/data/$4.png "$T/ref_$1.png" $5 $2 >"$T/log" 2>&1; then
+      check "cpu $1 matches the PyTorch reference" $PNGDIFF "$T/cpu_$1.png" "$T/ref_$1.png" 1
+    else bad "PyTorch reference $1" "$(tail -1 "$T/log")"; fi
+  done
+else skp "PyTorch reference" "needs torch, numpy and Pillow for $PYTHON"; fi
 # with only software OpenGL available (forced here, on Mesa), automatic mode must not pick it over the CPU backend
 if LIBGL_ALWAYS_SOFTWARE=1 $TO $BIN -v -m "$MODEL" -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/sw.png" >"$T/log" 2>&1 && ! grep -q "llvmpipe\|softpipe" "$T/log"; then
   ok "auto mode skips software OpenGL"

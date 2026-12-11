@@ -66,6 +66,10 @@ and the final warp + sigmoid blend are fused.
 
 ## Measurements
 
+The PyTorch reference is `tests/rife/reference.py`: Practical-RIFE's IFNet in plain PyTorch, reading the same
+`flownet.bin` (`python3 tests/rife/reference.py models/rife-v4.6 0.png 1.png out.png [scale] [timestep]`). `make test`
+compares the CPU backend with it when torch, numpy and Pillow are installed, and skips that check otherwise.
+
 Accuracy against the PyTorch reference and against ground truth (translated photo crops), with rife-ncnn-vulkan
 20221029 (fp16) for comparison:
 
