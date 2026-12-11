@@ -26,24 +26,37 @@ Usage: tinyrife -0 infile -1 infile1 -o outfile [options]...
 
   -h                   show this help
   -V                   show the version
-  -v                   verbose output (a line per frame instead of the progress bar)
+  -v                   verbose output (a progress bar and a line per frame)
   -u                   UHD mode: flow at half resolution (faster for 4K, more robust to large motion)
   -x                   spatial TTA mode: average over 8 flips/rotations (8x slower)
   -z                   temporal TTA mode: average with the frames swapped (2x slower)
   -0 input0-path       input image0 path (jpg/png)
   -1 input1-path       input image1 path (jpg/png)
-  -i input-path        input image directory (jpg/png)
-  -o output-path       output image path (jpg/png) or directory
+  -i input-path        input image directory (jpg/png) or video file (needs ffmpeg)
+  -o output-path       output image path (jpg/png), directory, or video file (needs ffmpeg)
   -n num-frame         target frame count (default=N*2)
   -s time-step         time step (0~1, default=0.5)
   -m model-path        rife v4.6 model path (default=models/rife-v4.6 next to the program)
   -g gpu-id            gpu device to use (-1=cpu, default=auto)
   -j load:proc:save    thread count (default=1:1:4; only the save count has an effect)
   -f format            output image format in directory mode (png/jpg, default=png)
+  -c codec             video output: ffmpeg encoder, e.g. libsvtav1 (default: ffmpeg's for the file type)
+  -q quality           video output: CRF 0-63, lower is better (libx264/x265, vp9, av1; else ffmpeg's -q:v)
   -b runs              pair mode: also time this many interpolations
 ```
 
 Differences from rife-ncnn-vulkan: only the v4.6 model, no webp, one device at a time. With `-g` unset the GPU is used, falling back to the CPU.
+
+## Video
+
+With `-i` a video file (mp4, mkv, mov, avi, webm, gif ...) and/or `-o` a video file, tinyrife runs the `ffmpeg` and
+`ffprobe` programs found on `PATH`; nothing is linked. Frames travel as raw RGB over a pipe, so a video can go to a
+directory of images, a directory to a video, or a video to a video. The output keeps the input's duration: the frame
+rate grows with the frame count (24 fps for a directory). The encoder is ffmpeg's default for the file extension
+(yuv420p, so an odd size gets one pixel of padding); `-c` picks another encoder, `-q` the quality. Run
+`ffmpeg -encoders` to see which ones your ffmpeg has: a build without libx264 falls back to the poor MPEG-4 part 2. The first audio track of a video input goes along: copied as is
+when the output has the same extension, else re-encoded by ffmpeg. A rotation flag in the file is ignored
+(frames are processed as stored).
 
 ## Implementation
 

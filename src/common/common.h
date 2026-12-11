@@ -154,6 +154,23 @@ void saver_write_rgba(Saver *s, char *dst, uint8_t *rgba, int w, int h);
 void saver_finish(Saver *s);   /* waits for all files; dies if any failed */
 const char *saver_error(void); /* first failure so far, or NULL */
 
+/* ---- video through ffmpeg (video.c): the ffmpeg and ffprobe programs on PATH, frames as raw RGB over a pipe ---- */
+int is_video(const char *path);   /* by extension: mp4, mkv, mov, avi, webm, gif ... */
+typedef struct VideoIn VideoIn;
+typedef struct VideoOut VideoOut;
+/* Dies if ffprobe or ffmpeg cannot be run or the file is no video. Gives the size, the frame rate and the frame count. */
+VideoIn *video_open(const char *path, int *w, int *h, double *fps, int *frames);
+uint8_t *video_next(VideoIn *v);                 /* the next frame, free() it; NULL at the end or on failure */
+const char *video_in_error(const VideoIn *v);   /* after NULL from video_next(): why it stopped early, or NULL */
+void video_in_close(VideoIn *v);
+/* Overwrites path; the encoder is ffmpeg's default. With audio_from (a video file), its first audio track goes along. */
+VideoOut *video_create(const char *path, int w, int h, double fps, const char *audio_from, const char *codec, int quality);
+/* codec: an ffmpeg encoder name (libx264 ...) or NULL for the default of the file type. quality: CRF for the x264, x265,
+ * vpx and av1 encoders (lower is better), else ffmpeg's -q:v; -1 for the encoder's default. */
+int parse_codec(const char *s);   /* 1 if s looks like an encoder name */
+void video_put(VideoOut *o, const uint8_t *rgb);                      /* dies if ffmpeg stopped */
+void video_finish(VideoOut *o);                                       /* waits for ffmpeg; dies if it failed */
+
 /* ---- progress bar on stderr, tqdm style:  45%|███████▏        | 45/100 [00:12<00:15, 3.71frame/s] ---- */
 typedef struct {
   int total, on, len;   /* len: characters of the last bar drawn */

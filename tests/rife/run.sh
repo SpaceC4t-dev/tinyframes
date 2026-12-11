@@ -65,7 +65,7 @@ rejects "dir rejects a missing input dir"   "cannot open directory" $B/fake -i "
 rejects "dir rejects output path = a file"  "not a directory"       $B/fake -i "$S" -o "$T/afile"
 rejects "rejects -j 0"                      "bad value"             $B/fake -j 0 -i "$S" -o "$T/e5"
 rejects "rejects -s 2"                      "bad value"             $B/fake -s 2 -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/e.png"
-rejects "rejects unknown options"           "bad argument"          $B/fake -q 1
+rejects "rejects unknown options"           "bad argument"          $B/fake -k 1
 rejects "rejects no arguments"              "Usage"                 $B/fake
 rejects "rejects mismatched frame sizes"    "frame sizes differ"    $B/fake -0 tests/data/tiny0.png -1 tests/data/frame1.png -o "$T/e.png"
 rejects "rejects a missing GPU id"          "no such GPU"           $B/fake -g 7 -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/e.png"
@@ -74,6 +74,33 @@ $B/fake -0 tests/data/exif/o6_upright.png -1 tests/data/exif/o6_upright.png -o "
 check "JPEG EXIF orientation is applied" $PNGDIFF "$T/exif.png" "$T/exif_ref.png" 4
 check "-u is accepted" $B/fake -u -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/u.png"
 check "-x -z are accepted" $B/fake -x -z -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/xz.png"
+
+# ---- video through ffmpeg: tests/fakeffmpeg stands in for ffmpeg and ffprobe, a "video" is raw RGB frames ----
+W=$(od -An -tu1 -j19 -N1 tests/data/tiny0.png | tr -d ' '); H=$(od -An -tu1 -j23 -N1 tests/data/tiny0.png | tr -d ' ')
+LOG="$T/ff.log"; : >"$LOG"
+FF="env PATH=$PWD/tests/fakeffmpeg:$PATH FAKE_W=$W FAKE_H=$H FAKE_LOG=$LOG"
+check "dir to video" $TO $FF $B/fake -i "$S" -o "$T/out.mp4"
+[ "$(wc -c <"$T/out.mp4")" = $((6 * W * H * 3)) ] && ok "dir to video: 3 -> 6 frames" || bad "dir to video: size" "$(wc -c <"$T/out.mp4")"
+grep -q -- "-s ${W}x${H} -framerate 48.00000 -i - .* $T/out.mp4\$" "$LOG" && ok "dir to video: size and frame rate go to ffmpeg" \
+  || bad "dir to video: ffmpeg command" "$(tail -1 "$LOG")"
+check "video to dir" $TO $FF $B/fake -i "$T/out.mp4" -o "$T/vd"
+[ "$(count "$T/vd")" = 12 ] && ok "video to dir: 6 -> 12 frames" || bad "video to dir: count" "$(count "$T/vd")"
+check "video to dir: first frame is the input" $PNGDIFF "$S/a.png" "$T/vd/00000001.png" 0
+check "video to video" $TO $FF $B/fake -n 9 -i "$T/out.mp4" -o "$T/out2.mkv"
+[ "$(wc -c <"$T/out2.mkv")" = $((9 * W * H * 3)) ] && ok "video to video -n 9" || bad "video to video: size" "$(wc -c <"$T/out2.mkv")"
+grep -q -- "-framerate 37.50000 " "$LOG" && ok "video to video keeps the duration (25 fps * 9 / 6)" || bad "video to video: frame rate" "$(tail -1 "$LOG")"
+check "video -c -q" $TO $FF $B/fake -c libsvtav1 -q 30 -i "$T/out.mp4" -o "$T/cq.mp4"
+grep -q -- "-c:v libsvtav1 -crf 30 " "$LOG" && ok "video -c -q go to ffmpeg" || bad "video -c -q: ffmpeg command" "$(tail -1 "$LOG")"
+check "video -c libx264 -q is a CRF too" $TO $FF $B/fake -c libvpx-vp9 -q 20 -i "$T/out.mp4" -o "$T/cq2.webm"
+grep -q -- "-c:v libvpx-vp9 -crf 20 -b:v 0 " "$LOG" && ok "vp9 gets -b:v 0" || bad "vp9 command" "$(tail -1 "$LOG")"
+check "video -q with the default codec uses -q:v" $TO $FF $B/fake -q 5 -i "$T/out.mp4" -o "$T/cq3.mp4"
+grep -q -- " -q:v 5 " "$LOG" && ok "default codec: -q:v" || bad "default codec command" "$(tail -1 "$LOG")"
+rejects "rejects a bad codec name" "bad value" $FF $B/fake -c "x;y" -i "$T/out.mp4" -o "$T/cq4.mp4"
+rejects "rejects -q 64" "bad value" $FF $B/fake -q 64 -i "$T/out.mp4" -o "$T/cq4.mp4"
+rejects "video: ffmpeg missing" "cannot run ffprobe" env PATH=/nonexistent $B/fake -i "$T/out.mp4" -o "$T/vd2"
+rejects "video: not found" "cannot read the video" $FF $B/fake -i "$T/none.mp4" -o "$T/vd3"
+rejects "video: ends early" "ended after 6 of 9 frames" env FAKE_NB=9 $FF $B/fake -i "$T/out.mp4" -o "$T/vd4"
+rejects "video: same input and output" "same file" $FF $B/fake -i "$T/out.mp4" -o "$T/out.mp4"
 check "-h exits 0" $BIN -h
 $BIN -V >"$T/ver" 2>&1 && grep -q "^tinyrife ." "$T/ver" && ok "-V prints the version" || bad "-V prints the version" "$(cat "$T/ver")"
 # the usage in docs/rife.md is the -h output
@@ -88,6 +115,40 @@ for m in trunc trail zeros; do mkdir "$T/m_$m"; done
 head -c 5000000 "$MODEL/flownet.bin" > "$T/m_trunc/flownet.bin"
 { cat "$MODEL/flownet.bin"; echo x; } > "$T/m_trail/flownet.bin"
 head -c 4096 /dev/zero > "$T/m_zeros/flownet.bin"
+
+# End to end with the real ffmpeg and the real model: a 2 s clip with a sine tone, 10 fps, goes through tinyrife.
+HAVE_FFMPEG=
+command -v ffmpeg >/dev/null 2>&1 && command -v ffprobe >/dev/null 2>&1 && HAVE_FFMPEG=1
+probe() { ffprobe -v error -select_streams "$2" -show_entries "$3" -of csv=p=0 "$1" 2>/dev/null | head -1; }   # file, stream, entry
+near() { awk -v a="$1" -v b="$2" -v d="$3" 'BEGIN { x = a - b; exit !((x < 0 ? -x : x) <= d) }'; }
+video_e2e() { # name, -g value
+  n=$1; g=$2
+  if [ -z "$HAVE_FFMPEG" ]; then skp "$n video" "ffmpeg and ffprobe not on PATH"; return; fi
+  V="$T/vid_$n"; mkdir "$V"
+  if ! ffmpeg -v error -f lavfi -i testsrc=size=96x64:rate=10:duration=2 -f lavfi -i sine=frequency=440:duration=2 \
+       -c:v mpeg4 -q:v 2 -c:a aac -shortest "$V/in.mp4" >"$T/log" 2>&1 \
+     || ! ffmpeg -v error -i "$V/in.mp4" -an -c:v copy "$V/silent.mp4" >"$T/log" 2>&1; then
+    skp "$n video" "this ffmpeg cannot make the test clip: $(tail -1 "$T/log")"; return
+  fi
+  check "$n video to video (mp4, audio copied)" $BIN -g $g -m "$MODEL" -i "$V/in.mp4" -o "$V/out.mp4"
+  [ "$(probe "$V/out.mp4" v:0 stream=width,height)" = 96,64 ] && ok "$n video: size kept" || bad "$n video: size" "$(probe "$V/out.mp4" v:0 stream=width,height)"
+  [ "$(probe "$V/out.mp4" v:0 stream=nb_frames)" = 40 ] && ok "$n video: 20 -> 40 frames" || bad "$n video: frames" "$(probe "$V/out.mp4" v:0 stream=nb_frames)"
+  [ "$(probe "$V/out.mp4" v:0 stream=r_frame_rate)" = 20/1 ] && ok "$n video: 20 fps" || bad "$n video: frame rate" "$(probe "$V/out.mp4" v:0 stream=r_frame_rate)"
+  [ "$(probe "$V/out.mp4" a:0 stream=codec_name)" = aac ] && ok "$n video: audio is there, still aac" || bad "$n video: audio" "$(probe "$V/out.mp4" a:0 stream=codec_name)"
+  vd=$(probe "$V/out.mp4" v:0 stream=duration); ad=$(probe "$V/out.mp4" a:0 stream=duration)
+  near "$vd" 2 0.1 && near "$ad" "$vd" 0.1 && ok "$n video: 2 s of picture and sound, in step" || bad "$n video: durations" "video $vd s, audio $ad s"
+  check "$n video to mkv (audio re-encoded)" $BIN -g $g -m "$MODEL" -i "$V/in.mp4" -o "$V/out.mkv"
+  [ -n "$(probe "$V/out.mkv" a:0 stream=codec_name)" ] && ok "$n video: audio survives a container change" || bad "$n video: mkv audio"
+  check "$n video without audio" $BIN -g $g -m "$MODEL" -i "$V/silent.mp4" -o "$V/silent_out.mp4"
+  [ -z "$(probe "$V/silent_out.mp4" a:0 stream=codec_name)" ] && [ "$(probe "$V/silent_out.mp4" v:0 stream=nb_frames)" = 40 ] \
+    && ok "$n video: no audio in, none out" || bad "$n video: silent input"
+  check "$n video to directory" $BIN -g $g -m "$MODEL" -i "$V/in.mp4" -o "$V/frames"
+  [ "$(count "$V/frames")" = 40 ] && ok "$n video to directory: 40 frames" || bad "$n video to directory: count" "$(count "$V/frames")"
+  ffmpeg -v error -y -i "$V/in.mp4" -frames:v 1 "$V/first.png" >/dev/null 2>&1
+  check "$n video to directory: first frame is the input's" $PNGDIFF "$V/first.png" "$V/frames/00000001.png" 1
+  check "$n directory to video" $BIN -g $g -m "$MODEL" -i "$V/frames" -o "$V/again.mp4"
+  [ "$(probe "$V/again.mp4" v:0 stream=nb_frames)" = 80 ] && ok "$n directory to video: 40 -> 80 frames" || bad "$n directory to video: frames" "$(probe "$V/again.mp4" v:0 stream=nb_frames)"
+}
 
 backend() { # name, -g value
   n=$1; g=$2
@@ -106,6 +167,7 @@ backend() { # name, -g value
   rejects "$n rejects trailing model data" "unexpected trailing data" $BIN -g $g -m "$T/m_trail" -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/r.png"
   rejects "$n rejects an all-zero model"   "flownet.bin"              $BIN -g $g -m "$T/m_zeros" -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/r.png"
   rejects "$n rejects a missing model"     "cannot open"              $BIN -g $g -m "$T/nonexistent" -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/r.png"
+  video_e2e $n $g
 }
 
 backend cpu -1

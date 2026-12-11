@@ -23,10 +23,10 @@ Usage: tinyesrgan -i infile -o outfile [options]...
 
   -h                   show this help
   -V                   show the version
-  -v                   verbose output: a line per image instead of the progress bar, and with the GPU,
+  -v                   verbose output: a progress bar and a line per image, and with the GPU,
                        GPU time per kind of shader
-  -i input-path        input image path (jpg/png) or directory
-  -o output-path       output image path (jpg/png) or directory
+  -i input-path        input image path (jpg/png), directory, or video file (needs ffmpeg)
+  -o output-path       output image path (jpg/png), directory, or video file (needs ffmpeg)
   -s scale             upscale ratio (2, 3, 4. default=4)
   -t tile-size         tile size (>=32/0=auto, default=0)
   -x                   TTA mode: average over 8 flips/rotations (8x slower)
@@ -36,6 +36,8 @@ Usage: tinyesrgan -i infile -o outfile [options]...
   -g gpu-id            gpu device to use (-1=cpu, default=auto)
   -j load:proc:save    thread count (default=1:1:2; only the save count has an effect)
   -f format            output image format in directory mode (png/jpg, default=png)
+  -c codec             video output: ffmpeg encoder, e.g. libsvtav1 (default: ffmpeg's for the file type)
+  -q quality           video output: CRF 0-63, lower is better (libx264/x265, vp9, av1; else ffmpeg's -q:v)
 ```
 
 With `-g` unset the GPU is used, falling back to the CPU.
@@ -43,6 +45,13 @@ With `-g` unset the GPU is used, falling back to the CPU.
 Differences from realesrgan-ncnn-vulkan: no webp, and one GPU at a time.
 TTA (`-x`) works as in realesrgan-ncnn-vulkan: every tile is also upscaled flipped and transposed (8 orientations), and
 the 8 outputs are averaged before they are rounded to 8 bits. It takes 8x the time.
+Video: with `-i` a video file (mp4, mkv, mov, avi, webm, gif ...) and/or `-o` a video file, tinyesrgan runs the `ffmpeg`
+and `ffprobe` programs found on `PATH`; nothing is linked. A video goes to a directory of images
+(`00000001.png`, ...) or to a video of the same frame rate, and a directory of equally sized images to a video (24 fps).
+The encoder is ffmpeg's default for the extension (yuv420p, one pixel of padding for an odd size); `-c` picks another
+encoder, `-q` the quality. A build of ffmpeg without libx264 falls back to the poor MPEG-4 part 2: see
+`ffmpeg -encoders`. The first audio track of a video input goes along: copied as is when the output has the same
+extension, else re-encoded by ffmpeg. A rotation flag is ignored, and transparency is dropped.
 Transparency is kept in PNG output (the alpha channel is upscaled with bicubic, not by the model).
 `-s 2` and `-s 3` run the 4x model and downscale the result (bicubic). `realesrnet-x4plus` is not part of the fetched
 release; put `realesrnet-x4plus.bin` in the model folder to use it.

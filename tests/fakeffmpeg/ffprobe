@@ -1,0 +1,11 @@
+#!/bin/sh
+# Stand-in for ffprobe in the tests: a "video" is a file of raw RGB frames of FAKE_W x FAKE_H at FAKE_FPS.
+for last; do :; done
+[ -f "$last" ] || { echo "$last: No such file or directory" >&2; exit 1; }
+echo "$*" >> "${FAKE_LOG:-/dev/null}"
+size=$(wc -c < "$last")
+echo "width=$FAKE_W"
+echo "height=$FAKE_H"
+echo "r_frame_rate=${FAKE_FPS:-25/1}"
+echo "nb_frames=${FAKE_NB:-$((size / (FAKE_W * FAKE_H * 3)))}"
+echo "duration=1.0"

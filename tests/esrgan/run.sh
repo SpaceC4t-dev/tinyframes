@@ -52,6 +52,36 @@ check "directory, mixed sizes" $B/fake -j 1:2:4 -i "$S" -o "$T/deep/out/"
 check "directory: same result as single file" $PNGDIFF "$T/a.png" "$T/deep/out/x.png" 0
 check "directory -f jpg" $B/fake -f jpg -i "$S" -o "$T/outj"
 
+# ---- video through ffmpeg: tests/fakeffmpeg stands in for ffmpeg and ffprobe, a "video" is raw RGB frames ----
+W=$(od -An -tu1 -j19 -N1 tests/data/tiny0.png | tr -d ' '); H=$(od -An -tu1 -j23 -N1 tests/data/tiny0.png | tr -d ' ')
+LOG="$T/ff.log"; : >"$LOG"
+FF="env PATH=$PWD/tests/fakeffmpeg:$PATH FAKE_W=$((4 * W)) FAKE_H=$((4 * H)) FAKE_LOG=$LOG"
+V="$T/two"; mkdir "$V"; cp tests/data/tiny0.png "$V/a.png"; cp tests/data/tiny0.png "$V/b.png"
+check "directory to video" $FF $B/fake -i "$V" -o "$T/out.mp4"
+[ "$(wc -c <"$T/out.mp4")" = $((2 * 16 * W * H * 3)) ] && ok "directory to video: 2 frames, 4x size" || bad "directory to video: size" "$(wc -c <"$T/out.mp4")"
+grep -q -- "-s $((4 * W))x$((4 * H)) -framerate 24.00000 -i - .* $T/out.mp4\$" "$LOG" && ok "directory to video: size and frame rate go to ffmpeg" \
+  || bad "directory to video: ffmpeg command" "$(tail -1 "$LOG")"
+check "video to directory" $FF $B/fake -i "$T/out.mp4" -o "$T/vd"
+[ "$(ls "$T/vd" | tr '\n' ' ')" = "00000001.png 00000002.png " ] && ok "video to directory: frame names" || bad "video to directory: names" "$(ls "$T/vd")"
+$B/fake -i "$T/a.png" -o "$T/a16.png" >/dev/null 2>&1
+check "video to directory: frame content" $PNGDIFF "$T/a16.png" "$T/vd/00000002.png" 0
+check "video to video" $FF $B/fake -s 2 -i "$T/out.mp4" -o "$T/out2.webm"
+[ "$(wc -c <"$T/out2.webm")" = $((2 * 64 * W * H * 3)) ] && ok "video to video -s 2" || bad "video to video: size" "$(wc -c <"$T/out2.webm")"
+check "video: keeps the frame rate" env FAKE_FPS=30000/1001 $FF $B/fake -i "$T/out.mp4" -o "$T/out3.mp4"
+grep -q -- "-framerate 29.97003 " "$LOG" && ok "video to video keeps the frame rate" || bad "video to video: frame rate" "$(tail -1 "$LOG")"
+rejects "video: sizes must match" "after upscaling" $FF $B/fake -i "$S" -o "$T/mixed.mp4"
+check "video -c -q" $TO $FF $B/fake -c libsvtav1 -q 30 -i "$T/out.mp4" -o "$T/cq.mp4"
+grep -q -- "-c:v libsvtav1 -crf 30 " "$LOG" && ok "video -c -q go to ffmpeg" || bad "video -c -q: ffmpeg command" "$(tail -1 "$LOG")"
+check "video -c libx264 -q is a CRF too" $TO $FF $B/fake -c libvpx-vp9 -q 20 -i "$T/out.mp4" -o "$T/cq2.webm"
+grep -q -- "-c:v libvpx-vp9 -crf 20 -b:v 0 " "$LOG" && ok "vp9 gets -b:v 0" || bad "vp9 command" "$(tail -1 "$LOG")"
+check "video -q with the default codec uses -q:v" $TO $FF $B/fake -q 5 -i "$T/out.mp4" -o "$T/cq3.mp4"
+grep -q -- " -q:v 5 " "$LOG" && ok "default codec: -q:v" || bad "default codec command" "$(tail -1 "$LOG")"
+rejects "rejects a bad codec name" "bad value" $FF $B/fake -c "x;y" -i "$T/out.mp4" -o "$T/cq4.mp4"
+rejects "rejects -q 64" "bad value" $FF $B/fake -q 64 -i "$T/out.mp4" -o "$T/cq4.mp4"
+rejects "video: ffmpeg missing" "cannot run ffprobe" env PATH=/nonexistent $B/fake -i "$T/out.mp4" -o "$T/vd2"
+rejects "video: same input and output" "same file" $FF $B/fake -i "$T/out.mp4" -o "$T/out.mp4"
+rejects "video: a frame is missing" "ended early" env FAKE_NB=5 $FF $B/fake -i "$T/out.mp4" -o "$T/vd3"
+
 before=$(cat "$S"/*.png | cksum)
 rejects "refuses input dir == output dir" "same" $B/fake -i "$S" -o "$S"
 [ "$(cat "$S"/*.png | cksum)" = "$before" ] && ok "inputs untouched afterwards" || bad "inputs were modified"
@@ -70,7 +100,7 @@ rejects "rejects an empty directory"   "no .png or .jpg" $B/fake -i "$T/empty" -
 rejects "rejects an unknown extension" "must end in"     $B/fake -i tests/data/tiny0.png -o "$T/a.webp"
 rejects "rejects -s 5"                 "bad value"       $B/fake -s 5 -i tests/data/tiny0.png -o "$T/e.png"
 rejects "rejects -t 8"                 "bad value"       $B/fake -t 8 -i tests/data/tiny0.png -o "$T/e.png"
-rejects "rejects unknown options"      "bad argument"    $B/fake -q 1
+rejects "rejects unknown options"      "bad argument"    $B/fake -k 1
 rejects "rejects no arguments"         "Usage"           $B/fake
 rejects "rejects a missing GPU id"     "no such GPU"     $B/fake -g 7 -i tests/data/tiny0.png -o "$T/e.png"
 check "-h exits 0" $BIN -h

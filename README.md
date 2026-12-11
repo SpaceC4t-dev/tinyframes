@@ -18,6 +18,7 @@ later) and Windows 10/11, x86-64, with the models included; `SHA256SUMS` lists t
 ## Build and run
 
 Needs Linux on x86-64, a C compiler, make and sh. Fetching the models also needs curl, sha256sum and unzip.
+Video files need ffmpeg and ffprobe on PATH (see the Video sections of docs/rife.md and docs/esrgan.md).
 
 ```sh
 ./fetch_models.sh       # models -> models/ (or: ./fetch_models.sh rife|esrgan)

@@ -11,7 +11,7 @@ INC    := -Isrc/common -isystem third_party   # stb: system headers, so lint che
 # only the cpu.c files are built for AVX2; they check the CPU at run time
 CPU    := -march=x86-64-v3 -fopenmp
 HDRS   := $(wildcard src/*/*.h third_party/*.h)
-COMMON := $(B)/common/common.o $(B)/common/glctx.o $(B)/common/png.o
+COMMON := $(B)/common/common.o $(B)/common/glctx.o $(B)/common/png.o $(B)/common/video.o
 RIFE   := $(B)/rife/main.o $(B)/rife/gl.o $(B)/rife/cpu.o
 ESRGAN := $(B)/esrgan/main.o $(B)/esrgan/model.o $(B)/esrgan/gl.o $(B)/esrgan/cpu.o
 
@@ -70,7 +70,7 @@ $(B)/%/shaders.h: src/%/shaders/* src/common/shaders/* src/common/embed.sh | $(B
 # --- tests ---
 
 # each command line against a fake backend: file handling and error paths, no model and no GPU
-FAKE_COMMON := src/common/common.c src/common/png.c
+FAKE_COMMON := src/common/common.c src/common/png.c src/common/video.c
 $(B)/rife/fake$(EXE): src/rife/main.c $(FAKE_COMMON) tests/rife/fake.c $(HDRS) | $(B)/rife
 	$(CC) $(CFLAGS) -pthread $(INC) -Isrc/rife src/rife/main.c $(FAKE_COMMON) tests/rife/fake.c -o $@ $(LIBS)
 $(B)/esrgan/fake$(EXE): src/esrgan/main.c $(FAKE_COMMON) tests/esrgan/fake.c $(HDRS) | $(B)/esrgan

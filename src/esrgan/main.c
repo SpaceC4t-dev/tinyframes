@@ -11,10 +11,10 @@ static const char USAGE[] =
     "       tinyesrgan -i indir -o outdir [options]...\n\n"
     "  -h                   show this help\n"
     "  -V                   show the version\n"
-    "  -v                   verbose output: a line per image instead of the progress bar, and with the GPU,\n"
+    "  -v                   verbose output: a progress bar and a line per image, and with the GPU,\n"
     "                       GPU time per kind of shader\n"
-    "  -i input-path        input image path (jpg/png) or directory\n"
-    "  -o output-path       output image path (jpg/png) or directory\n"
+    "  -i input-path        input image path (jpg/png), directory, or video file (needs ffmpeg)\n"
+    "  -o output-path       output image path (jpg/png), directory, or video file (needs ffmpeg)\n"
     "  -s scale             upscale ratio (2, 3, 4. default=4)\n"
     "  -t tile-size         tile size (>=32/0=auto, default=0)\n"
     "  -x                   TTA mode: average over 8 flips/rotations (8x slower)\n"
@@ -23,11 +23,13 @@ static const char USAGE[] =
     "                       realesrnet-x4plus (not downloaded by fetch_models.sh)\n"
     "  -g gpu-id            gpu device to use (-1=cpu, default=auto)\n"
     "  -j load:proc:save    thread count (default=1:1:2; only the save count has an effect)\n"
-    "  -f format            output image format in directory mode (png/jpg, default=png)\n";
+    "  -f format            output image format in directory mode (png/jpg, default=png)\n"
+    "  -c codec             video output: ffmpeg encoder, e.g. libsvtav1 (default: ffmpeg's for the file type)\n"
+    "  -q quality           video output: CRF 0-63, lower is better (libx264/x265, vp9, av1; else ffmpeg's -q:v)\n";
 
 typedef struct {
-  const char *in, *out, *model_dir, *model, *format;
-  int scale, tile, gpu, auto_gpu, save_threads, verbose, tta;
+  const char *in, *out, *model_dir, *model, *format, *codec;
+  int quality, scale, tile, gpu, auto_gpu, save_threads, verbose, tta;
 } Options;
 
 typedef struct {
@@ -42,14 +44,21 @@ typedef struct {
   Image *images;
   int n;
   Queue q;
+  VideoIn *video;   /* the frames come from this video, not from files */
+  double fps;
 } Loader;
 
 static void *loader_main(void *p) {
   Loader *l = p;
   for (int i = 0; i < l->n; i++) {
     Image *im = &l->images[i];
-    im->rgb = load_rgb_alpha(im->src, &im->w, &im->h, &im->alpha);
-    if (!im->rgb) im->why = image_error(im->src);
+    if (l->video) {
+      im->rgb = video_next(l->video);
+      if (!im->rgb) im->why = video_in_error(l->video) ? video_in_error(l->video) : "the video ended early";
+    } else {
+      im->rgb = load_rgb_alpha(im->src, &im->w, &im->h, &im->alpha);
+      if (!im->rgb) im->why = image_error(im->src);
+    }
     q_push(&l->q, im);
   }
   q_close(&l->q);
@@ -106,10 +115,26 @@ static uint8_t *add_alpha(const uint8_t *rgb, const uint8_t *alpha, int w, int h
 static int cmp_dst(const void *a, const void *b) { return strcmp(((const Image *)a)->dst, ((const Image *)b)->dst); }
 
 /* The work list: one image, or every image in a directory as <outdir>/<name>.<format>. */
-static Image *plan(const Options *o, int *count) {
+static Image *plan(const Options *o, Loader *l, int *count) {
   Image *v;
+  int to_video = is_video(o->out);
+  if (!is_dir(o->in) && is_video(o->in)) {   /* every frame of a video: <outdir>/<number>.<format>, or a video */
+    int w, h, n;
+    l->video = video_open(o->in, &w, &h, &l->fps, &n);
+    if (to_video) {
+      if (same_file(o->in, o->out)) die("input and output are the same file");
+    } else {
+      make_dirs(o->out);
+    }
+    v = xmalloc_c((size_t)n * sizeof *v);
+    for (int i = 0; i < n; i++)
+      v[i] = (Image){.src = fmt_alloc("%s, frame %d", o->in, i + 1), .w = w, .h = h,
+                     .dst = to_video ? NULL : fmt_alloc("%s/%08d.%s", o->out, i + 1, o->format)};
+    *count = n;
+    return v;
+  }
   if (!is_dir(o->in)) {
-    if (!path_ext(o->out)) die("output must end in .png or .jpg: %s", o->out);
+    if (!path_ext(o->out) && !to_video) die("output must end in .png or .jpg: %s", o->out);
     v = xmalloc_c(sizeof *v);
     v[0] = (Image){.src = fmt_alloc("%s", o->in), .dst = fmt_alloc("%s", o->out)};
     *count = 1;
@@ -118,17 +143,17 @@ static Image *plan(const Options *o, int *count) {
   int n;
   char **src = list_images(o->in, &n);
   if (!n) die("no .png or .jpg images in %s", o->in);
-  make_dirs(o->out);
+  if (!to_video) make_dirs(o->out);
   if (same_file(o->in, o->out)) die("input and output directory are the same: outputs would overwrite inputs");
   v = xmalloc_c((size_t)n * sizeof *v);
   for (int i = 0; i < n; i++) {
     const char *base = strrchr(src[i], '/') + 1;
     int stem = (int)(strrchr(base, '.') - base);
-    v[i] = (Image){.src = src[i], .dst = fmt_alloc("%s/%.*s.%s", o->out, stem, base, o->format)};
+    v[i] = (Image){.src = src[i], .dst = to_video ? NULL : fmt_alloc("%s/%.*s.%s", o->out, stem, base, o->format)};
   }
   free((void *)src);
-  qsort(v, (size_t)n, sizeof *v, cmp_dst);
-  for (int i = 1; i < n; i++)
+  if (!to_video) qsort(v, (size_t)n, sizeof *v, cmp_dst);   /* a video is in the order of the input names */
+  for (int i = 1; !to_video && i < n; i++)
     if (!strcmp(v[i - 1].dst, v[i].dst)) die("%s and %s would both be written to %s", v[i - 1].src, v[i].src, v[i].dst);
   *count = n;
   return v;
@@ -151,14 +176,14 @@ static const EsrganBackend *open_backend(const Options *o) {
 
 int main(int argc, char **argv) {
   utf8_args(&argc, &argv);
-  Options o = {.model = "realesr-animevideov3", .format = "png", .scale = 4, .auto_gpu = 1, .save_threads = 2};
+  Options o = {.quality = -1, .model = "realesr-animevideov3", .format = "png", .scale = 4, .auto_gpu = 1, .save_threads = 2};
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
     if (!strcmp(a, "-h")) { fputs(USAGE, stdout); return 0; }
     if (!strcmp(a, "-V")) { printf("tinyesrgan %s\n", TF_VERSION); return 0; }
     if (!strcmp(a, "-v")) { o.verbose = 1; continue; }
     if (!strcmp(a, "-x")) { o.tta = 1; continue; }
-    if (a[0] != '-' || !a[1] || a[2] || !strchr("iostmngjf", a[1]) || i + 1 >= argc) die("bad argument: %s\n\n%s", a, USAGE);
+    if (a[0] != '-' || !a[1] || a[2] || !strchr("iostmngjfcq", a[1]) || i + 1 >= argc) die("bad argument: %s\n\n%s", a, USAGE);
     const char *v = argv[++i];
     int ok = 1;
     switch (a[1]) {
@@ -171,13 +196,15 @@ int main(int argc, char **argv) {
       case 'g': ok = parse_int(v, &o.gpu) && o.gpu >= -1; o.auto_gpu = 0; break;
       case 'j': ok = (o.save_threads = parse_jobs(v)) > 0; break;
       case 'f': o.format = v; ok = !strcmp(v, "png") || !strcmp(v, "jpg"); break;
+      case 'c': o.codec = v; ok = parse_codec(v); break;
+      case 'q': ok = parse_int(v, &o.quality) && o.quality >= 0 && o.quality <= 63; break;
     }
     if (!ok) die("bad value for %s: %s", a, v);
   }
   if (!o.in || !o.out) die("%s", USAGE);
 
-  Loader l;
-  l.images = plan(&o, &l.n);
+  Loader l = {0};
+  l.images = plan(&o, &l, &l.n);
   const EsrganBackend *be = open_backend(&o);
   char *default_models = exe_relative("models");
   Esrgan *e = be->create(o.model_dir ? o.model_dir : default_models, o.model, o.tile, o.tta);
@@ -191,10 +218,13 @@ int main(int argc, char **argv) {
   saver_start(&s, o.save_threads);
 
   int failed = 0, done = 0;
+  VideoOut *vout = NULL;
+  int to_video = is_video(o.out), vw = 0, vh = 0;
   Progress bar;
-  progress_start(&bar, l.n, "img", !o.verbose);   /* -v prints a line per image instead */
+  progress_start(&bar, l.n, "img", o.verbose);   /* silent without -v */
   for (Image *im; (im = q_pop(&l.q)) != NULL;) {
     done++;
+    if (!im->rgb && (l.video || to_video)) die("cannot read %s: %s", im->src, im->why);   /* a gap would shift the video */
     if (!im->rgb) {   /* report it and carry on with the rest */
       progress_clear(&bar);
       fprintf(stderr, "cannot read %s: %s\n", im->src, im->why);
@@ -212,7 +242,14 @@ int main(int argc, char **argv) {
       free(big);
       big = small, W = o.scale * im->w, H = o.scale * im->h;
     }
-    if (im->alpha && !strcmp(path_ext(im->dst), "png")) {   /* JPEG has no alpha */
+    if (to_video) {   /* every frame has the size of the first; no transparency */
+      if (!vout) vout = video_create(o.out, W, H, l.video ? l.fps : 24.0, l.video ? o.in : NULL, o.codec, o.quality), vw = W, vh = H;
+      if (W != vw || H != vh) die("%s is %dx%d after upscaling, the video is %dx%d", im->src, W, H, vw, vh);
+      video_put(vout, big);
+      free(big);
+      free(im->alpha);
+      im->alpha = NULL;
+    } else if (im->alpha && !strcmp(path_ext(im->dst), "png")) {   /* JPEG has no alpha */
       saver_write_rgba(&s, fmt_alloc("%s", im->dst), add_alpha(big, im->alpha, im->w, im->h, W, H), W, H);
       free(big);
     } else {
@@ -220,12 +257,16 @@ int main(int argc, char **argv) {
     }
     free(im->rgb);
     free(im->alpha);
-    if (o.verbose)
-      fprintf(stderr, "%d/%d %s -> %s (%dx%d, %.2fs)\n", done, l.n, im->src, im->dst, W, H, now_s() - t0);
+    if (o.verbose) {
+      progress_clear(&bar);
+      fprintf(stderr, "%d/%d %s -> %s (%dx%d, %.2fs)\n", done, l.n, im->src, im->dst ? im->dst : o.out, W, H, now_s() - t0);
+    }
     progress_update(&bar, done);
   }
   pthread_join(loader, NULL);
   saver_finish(&s);
+  if (vout) video_finish(vout);
+  if (l.video) video_in_close(l.video);
   progress_end(&bar);
 
   q_destroy(&l.q);
