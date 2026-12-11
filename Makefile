@@ -38,8 +38,8 @@ $(B)/rife/gl.o: $(B)/rife/shaders.h
 $(B)/esrgan/gl.o: $(B)/esrgan/shaders.h
 
 # each program's GLSL embedded as C strings
-$(B)/%/shaders.h: src/%/shaders/* src/common/embed.sh | $(B)/%
-	src/common/embed.sh src/$*/shaders $@
+$(B)/%/shaders.h: src/%/shaders/* src/common/shaders/* src/common/embed.sh | $(B)/%
+	src/common/embed.sh $@ src/$*/shaders src/common/shaders
 
 # --- tests ---
 

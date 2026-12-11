@@ -61,7 +61,7 @@ struct Esrgan {
 
 /* Upload one convolution, packed as wt[oc4][ic4][tap] (direct) or wt[36][oc4][ic4] (Winograd F(4x4, 3x3)) of mat4
  * with column i = input channel and row j = output channel (std430: column major). The Winograd weights are 4x larger
- * than the 3x3 ones, so they are transformed on the GPU (shaders/wino_weights.comp): less to upload, and no slow CPU
+ * than the 3x3 ones, so they are transformed on the GPU (src/common/shaders/wino_weights.comp): less to upload, and no slow CPU
  * pass over them. */
 static void upload(Esrgan *e, const Weights *s, int wino) {
   int oc4 = cdiv(s->outc, 4), ic4 = cdiv(s->inc, 4);

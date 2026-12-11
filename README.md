@@ -27,7 +27,7 @@ JPEG EXIF orientation is ignored: rotate such photos before processing.
 ## Layout
 
 ```
-src/common/     headless GL context, queue, paths, images, shader embedding, Winograd kernels
+src/common/     headless GL context, queue, paths, images, shader embedding, Winograd kernels and shaders
 src/rife/       command line, GL and CPU backends, shaders
 src/esrgan/     command line, GL and CPU backends, shaders
 tests/          per-program tests and golden images; shared test images
