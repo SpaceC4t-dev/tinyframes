@@ -52,8 +52,11 @@ step is one `mat4 * vec4`. Shaders:
 | prep | warp + concat + bilinear downscale (align_corners=False) into the block input, fused |
 | conv3x3 | stride 1/2, bias, LeakyReLU(0.2), optional residual add; output-channel group per workgroup (uniform weight loads) |
 | deconv | ConvTranspose 4x4/s2 fused with PixelShuffle(2); one thread per input pixel, compile-time taps |
-| update | bilinear upsample of block output, accumulate flow (x scale) and mask |
 | final | sigmoid mask, two warps, blend, pack RGBA8 |
+
+The flow and mask are never stored at full resolution: the deconvs write each block's (small) output into one buffer,
+and `prep` and `final` sum the earlier blocks' outputs, bilinearly upsampled, at the pixels they read
+(`shaders/common.glsl`).
 | unpack / pack | tight RGB24 <-> padded RGBA8 on the GPU, so the host does no per-pixel work |
 
 Warp matches `grid_sample(bilinear, padding="border", align_corners=True)`.
@@ -84,12 +87,12 @@ GL time per frame, AMD Renoir iGPU (Radeon Vega, Mesa 26.2):
 
 | resolution | GL GPU time | rife-ncnn-vulkan |
 |---|---|---|
-| 128x128 | 8.1 ms | **5.2 ms** |
-| 256x256 | **12.1 ms** | 13.8 ms |
-| 640x360 | **32.4 ms** | 45.5 ms |
-| 960x540 | **66.5 ms** | 99.9 ms |
-| 1280x720 | **110.8 ms** | 184.1 ms |
-| 1920x1080 | **249.7 ms** | 462.1 ms |
+| 128x128 | 7.8 ms | **5.2 ms** |
+| 256x256 | **11.3 ms** | 13.8 ms |
+| 640x360 | **28.1 ms** | 45.5 ms |
+| 960x540 | **56.6 ms** | 99.9 ms |
+| 1280x720 | **97.9 ms** | 184.1 ms |
+| 1920x1080 | **224.9 ms** | 462.1 ms |
 
 UHD mode (`-u`) is Practical-RIFE's `scale = 0.5`: every IFBlock runs at half its usual resolution (scales 16, 8, 4, 2,
 frames padded to a multiple of 64) and only the final warp is at full resolution. Both backends match the PyTorch
@@ -98,8 +101,8 @@ estimate), so use it where normal mode is too slow or the motion is too large. T
 
 | resolution | GL | GL `-u` | CPU | CPU `-u` |
 |---|---|---|---|---|
-| 1920x1080 | 244 ms | 74 ms | 305 ms | 142 ms |
-| 3840x2160 | 1005 ms | 300 ms | 1181 ms | 562 ms |
+| 1920x1080 | 219 ms | 60 ms | 305 ms | 142 ms |
+| 3840x2160 | 907 ms | 245 ms | 1181 ms | 562 ms |
 
 CPU time per frame against the same graph in stock PyTorch (same weights; torch 2.15.0+cpu from pip, with oneDNN),
 mean ms, Ryzen 5 4650U (6C/12T, Zen 2):

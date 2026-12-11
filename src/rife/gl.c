@@ -77,7 +77,7 @@ typedef struct {
 struct Rife {
   int h, w, H, W; /* image and padded size */
   size_t nbytes;
-  GLuint img[3], out, raw_in, raw_out, flow, mask; /* img[]: 2 live frames + 1 spare, rotated by push() */
+  GLuint img[3], out, raw_in, raw_out, res; /* img[]: 2 live frames + 1 spare, rotated by push(); res: block outputs */
   int prev, last, count;
   Step steps[MAX_STEPS];
   int nsteps;
@@ -127,10 +127,14 @@ static float *pack_deconv(const Layer *l) {
 
 /* ------------------------------------------------------------------ pipeline construction */
 
-enum { PX = 1, OT = 4, LX = 16, LY = 4 }; /* conv tiling: pixels per thread, out-channel groups per workgroup, local size */
+/* conv tiling: pixels per thread, output channel groups per workgroup (stride 1, stride 2), local size (16x4 or 8x8,
+ * whichever wastes fewer threads on the edges: block 0 is only 40x23 at 720p) */
+enum { PX = 1, OT = 4, OT_S2 = 8 };
 
 static void add_conv(Rife *r, const char *name, GLuint in, const Layer *l, GLuint out, int ic4, int stride, int resid, int hi, int wi, int ho, int wo) {
-  int oc4 = l->outc / 4, ot = OT;
+  int oc4 = l->outc / 4, ot = stride == 2 ? OT_S2 : OT;
+  int LX = 16, LY = 4;
+  if (cdiv(wo, 8) * 8 * cdiv(ho, 8) * 8 < cdiv(wo, 16) * 16 * cdiv(ho, 4) * 4) LX = 8, LY = 8;
   while (oc4 % ot) ot /= 2;
   float *wt = pack_conv(l, ic4 * 4);
   GLuint wbuf = gl_buffer((size_t)oc4 * ic4 * 9 * 64, wt), bbuf = gl_buffer(l->outc * 4, l->b);
@@ -160,16 +164,22 @@ static Rife *create(int h, int w, const char *model_dir, int uhd) {
   r->unpack = gl_program(SRC_UNPACK, "#define W %d\n#define H %d\n#define IW %d\n#define IH %d\n", W, H, w, h);
   r->pack = gl_program(SRC_PACK, "#define W %d\n#define H %d\n#define IW %d\n#define IH %d\n", W, H, w, h);
   r->prev = 0, r->last = 1;
-  r->flow = gl_buffer((size_t)H * W * 16, NULL);
-  r->mask = gl_buffer((size_t)H * W * 4, NULL);
+  /* the block outputs, one after another (see shaders/common.glsl), and their layout as defines for prep and final */
+  int ro[N_BLOCKS + 1] = {0};
+  for (int bi = 0; bi < N_BLOCKS; bi++) ro[bi + 1] = ro[bi] + 2 * (H / (SCALES[bi] * down)) * (W / (SCALES[bi] * down));
+  r->res = gl_buffer((size_t)ro[N_BLOCKS] * 16, NULL);
+  char blocks[256];
+  snprintf(blocks, sizeof blocks, "#define S0 %d\n#define S1 %d\n#define S2 %d\n#define S3 %d\n"
+           "#define RO0 %d\n#define RO1 %d\n#define RO2 %d\n#define RO3 %d\n",
+           SCALES[0] * down, SCALES[1] * down, SCALES[2] * down, SCALES[3] * down, ro[0], ro[1], ro[2], ro[3]);
 
   for (int bi = 0; bi < N_BLOCKS; bi++) {
     const Layer *B = &L[bi * BLOCK_LAYERS];
     r->block = bi;
     int s = SCALES[bi] * down, first = bi == 0, hs = H / s, ws = W / s, cin4 = first ? 2 : 3;
     GLuint xin = gl_buffer((size_t)cin4 * hs * ws * 16, NULL);
-    GLuint prep = gl_program(SRC_PREP, "#define W %d\n#define H %d\n#define S %d\n#define FIRST %d\n#define WO %d\n#define HO %d\n",
-                             W, H, s, first, ws, hs);
+    GLuint prep = gl_program(SRC_PREP, "#define W %d\n#define H %d\n#define S %d\n#define FIRST %d\n#define WO %d\n#define HO %d\n"
+                             "#define NB %d\n%s", W, H, s, first, ws, hs, bi, blocks);
     add_step(r, "prep", prep, cdiv(ws, 8), cdiv(hs, 8), 1)->buf[3] = xin;
 
     GLuint cur = xin;
@@ -186,21 +196,17 @@ static Rife *create(int h, int w, const char *model_dir, int uhd) {
 
     /* deconv + PixelShuffle -> (flow4, mask) at block input resolution */
     float *dwt = pack_deconv(&B[10]);
-    GLuint tmp = gl_buffer((size_t)2 * hs * ws * 16, NULL);
-    GLuint dprog = gl_program(SRC_DECONV, "#define IC4 %d\n#define HI %d\n#define WI %d\n#define HO %d\n#define WO %d\n",
-                              c4, ch, cw, hs, ws);
-    Step *ds = add_step(r, "deconv", dprog, cdiv(cw, 8), cdiv(ch, 8), 1);
+    GLuint dprog = gl_program(SRC_DECONV, "#define IC4 %d\n#define HI %d\n#define WI %d\n#define HO %d\n#define WO %d\n"
+                              "#define OO %d\n", c4, ch, cw, hs, ws, ro[bi]);
+    Step *ds = add_step(r, "deconv", dprog, cdiv(cw, 8), cdiv(ch, 8), 2);   /* z: output row parity */
     ds->buf[0] = pp[0];
     ds->buf[1] = gl_buffer((size_t)16 * c4 * B[10].outc * 16, dwt);
     ds->buf[2] = gl_buffer(B[10].outc * 4, B[10].b);
-    ds->buf[3] = tmp;
+    ds->buf[3] = r->res;
     free(dwt);
-
-    GLuint uprog = gl_program(SRC_UPDATE, "#define W %d\n#define H %d\n#define S %d\n#define FIRST %d\n", W, H, s, first);
-    add_step(r, "update", uprog, cdiv(W, 8), cdiv(H, 8), 1)->buf[0] = tmp;
   }
   r->block = -1;
-  GLuint fprog = gl_program(SRC_FINAL, "#define W %d\n#define H %d\n", W, H);
+  GLuint fprog = gl_program(SRC_FINAL, "#define W %d\n#define H %d\n%s", W, H, blocks);
   add_step(r, "final", fprog, cdiv(W, 8), cdiv(H, 8), 1)->buf[3] = r->out;
 
   for (int i = 0; i < N_LAYERS; i++) free(L[i].w), free(L[i].b);
@@ -237,8 +243,7 @@ static void push(Rife *r, const uint8_t *rgb) {
 static void rife_run(Rife *r, float timestep, int timed) {
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, r->img[r->prev]);
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, r->img[r->last]);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, r->flow);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 7, r->mask);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, r->res);
   for (int i = 0; i < r->nsteps; i++) {
     Step *s = &r->steps[i];
     for (int b = 0; b < 4; b++)

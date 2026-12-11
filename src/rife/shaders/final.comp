@@ -6,8 +6,9 @@ void main() {
   int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
   if (x >= W || y >= H) return;
   int o = y * W + x;
-  vec4 f = flow[o];
-  float m = 1.0 / (1.0 + exp(-mask[o]));
+  vec4 f; float ml;
+  flow_mask(x, y, 4, f, ml);
+  float m = 1.0 / (1.0 + exp(-ml));
   vec3 r = warp0(x, y, f.xy) * m + warp1(x, y, f.zw) * (1.0 - m);
   outp[o] = packUnorm4x8(vec4(r, 1.0));
 }

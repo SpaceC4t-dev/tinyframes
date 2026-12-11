@@ -18,9 +18,10 @@ void main() {
     vec4 p0 = px0(x, y), p1 = px1(x, y);
     a += vec4(p0.rgb, p1.r); b += vec4(p1.gb, timestep, 0.0);
 #else
-    vec4 f = flow[y * W + x];
+    vec4 f; float m;
+    flow_mask(x, y, NB, f, m);
     vec3 w0 = warp0(x, y, f.xy), w1 = warp1(x, y, f.zw);
-    a += vec4(w0, w1.r); b += vec4(w1.gb, timestep, mask[y * W + x]); c += f;
+    a += vec4(w0, w1.r); b += vec4(w1.gb, timestep, m); c += f;
 #endif
   }
   float inv = 1.0 / float(NT * NT);

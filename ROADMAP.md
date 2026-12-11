@@ -3,21 +3,21 @@
 ## tinyrife
 
 Current state: the OpenGL 4.3 / fp32 port matches the PyTorch reference within 1 uint8 level and is GPU-bound end to end
-(1080p: 250 ms GPU, 254 ms streaming end to end on an AMD Renoir iGPU; 1.4-1.7x faster than rife-ncnn-vulkan at 540p+).
+(1080p: 225 ms GPU on an AMD Renoir iGPU; 1.8-2.1x faster than rife-ncnn-vulkan at 540p+).
 Main convs run at 74-80% of fp32 peak, so the remaining work is mostly features, polish and portability.
 
 Priority order:
 
-### 1. Shader tuning (speed, medium)
+### 1. Shader tuning (speed, small gains left)
 
-Expected total: roughly 111 -> 100 ms at 720p.
+Done: 720p 108 -> 98 ms (deconv split by output row parity, 8 output channel groups for the stride-2 convs, 8x8
+workgroups where they waste fewer threads (block 0), no full-res flow/mask buffers). The residual convs are now 75% of
+the time at 74-80% of fp32 peak. Tried and slower: deconv split by both parities, more pixels per thread for conv0a,
+other tilings for the residual convs.
 
-- **deconv**: 128 VGPRs -> 2 waves/SIMD (34% of peak). Split the 20 output channels across workgroups (z) to cut
-  registers; ~5 ms.
-- **block 0**: 920-pixel grid cannot fill 6 CUs (57% of peak). Split input channels or use smaller tiles for more
-  workgroups.
-- **conv0a** (12 input channels, 37% of peak): load-bound; increase pixels per thread for this shape only.
-- **fuse `update` into the next block's `prep`**: saves a full-res read/write per block; a few ms.
+- Residual convs as Winograd, as in tinyesrgan: worth it only for the wide blocks (192/128 channels), where the GEMM
+  outweighs the transforms; blocks 0-1 are ~17 ms at 720p.
+- **block 0** still runs at ~60% of peak (920 pixels cannot fill 6 CUs): split input channels across workgroups.
 
 Method: `./tinyrife -v -b N ...` for GPU time per stage, convert to % of peak
 (6 CU x 64 x 2 x 1.5 GHz = 1.15 TFLOP/s), and check `MESA_SHADER_CACHE_DISABLE=true AMD_DEBUG=cs,stats,asm` for
