@@ -10,6 +10,7 @@ static const char USAGE[] =
     "Usage: tinyesrgan -i infile -o outfile [options]...\n"
     "       tinyesrgan -i indir -o outdir [options]...\n\n"
     "  -h                   show this help\n"
+    "  -V                   show the version\n"
     "  -v                   verbose output (with the GPU: also GPU time per kind of shader)\n"
     "  -i input-path        input image path (jpg/png) or directory\n"
     "  -o output-path       output image path (jpg/png) or directory\n"
@@ -17,7 +18,7 @@ static const char USAGE[] =
     "  -t tile-size         tile size (>=32/0=auto, default=0)\n"
     "  -m model-path        folder with the models (default=models next to the program)\n"
     "  -n model-name        realesr-animevideov3 (default) | realesrgan-x4plus | realesrgan-x4plus-anime |\n"
-    "                       realesrnet-x4plus\n"
+    "                       realesrnet-x4plus (not downloaded by fetch_models.sh)\n"
     "  -g gpu-id            gpu device to use (-1=cpu, default=auto)\n"
     "  -j load:proc:save    thread count (default=1:1:2; only the save count has an effect)\n"
     "  -f format            output image format in directory mode (png/jpg, default=png)\n";
@@ -152,6 +153,7 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
     if (!strcmp(a, "-h")) { fputs(USAGE, stdout); return 0; }
+    if (!strcmp(a, "-V")) { printf("tinyesrgan %s\n", TF_VERSION); return 0; }
     if (!strcmp(a, "-v")) { o.verbose = 1; continue; }
     if (a[0] != '-' || !a[1] || a[2] || !strchr("iostmngjf", a[1]) || i + 1 >= argc) die("bad argument: %s\n\n%s", a, USAGE);
     const char *v = argv[++i];

@@ -4,12 +4,12 @@
 #include "common.h"
 #include "model.h"
 
-static const struct { const char *name, *file; int blocks, tile, pad; } MODELS[] = {
+static const struct { const char *name, *file; int blocks, tile, pad, fetched; } MODELS[] = {
   /* blocks 0 = SRVGGNetCompact. Its receptive field radius is 18, so with that padding tiling is exact. */
-  {"realesr-animevideov3", "realesr-animevideov3-x4", 0, 512, 18},
-  {"realesrgan-x4plus", "realesrgan-x4plus", 23, 256, 10},
-  {"realesrnet-x4plus", "realesrnet-x4plus", 23, 256, 10},
-  {"realesrgan-x4plus-anime", "realesrgan-x4plus-anime", 6, 256, 10},
+  {"realesr-animevideov3", "realesr-animevideov3-x4", 0, 512, 18, 1},
+  {"realesrgan-x4plus", "realesrgan-x4plus", 23, 256, 10, 1},
+  {"realesrnet-x4plus", "realesrnet-x4plus", 23, 256, 10, 0},   /* not in the ncnn release fetch_models.sh uses */
+  {"realesrgan-x4plus-anime", "realesrgan-x4plus-anime", 6, 256, 10, 1},
 };
 
 
@@ -50,7 +50,10 @@ void model_load(Model *m, const char *model_dir, const char *name, int tile) {
 
   char *path = fmt_alloc("%s/%s.bin", model_dir, MODELS[k].file);
   FILE *f = fopen(path, "rb");
-  if (!f) die("cannot open %s: %s (./fetch_models.sh downloads the models)", path, strerror(errno));
+  if (!f)
+    die("cannot open %s: %s (%s)", path, strerror(errno),
+        MODELS[k].fetched ? "./fetch_models.sh downloads the models"
+                          : "this model is not part of the downloaded release: see docs/esrgan.md");
   if (!m->blocks) {   /* SRVGG: 17 x (conv, PReLU), then the 48-channel conv */
     for (int i = 0; i < SRVGG_CONVS - 1; i++) {
       Weights *l = read_conv(m, f, path, 64, i ? 64 : 3);

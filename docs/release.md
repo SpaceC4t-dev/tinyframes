@@ -33,7 +33,7 @@ tinyrife.exe -0 frame0.png -1 frame1.png -o middle.png
 tinyesrgan.exe -i photo.jpg -o photo_x4.png
 ```
 
-`-h` lists the options; `-v` prints the version and which GPU or CPU is used.
+`-h` lists the options, `-V` prints the version, and `-v` reports which GPU or CPU is used.
 
 On Windows, `-g 0` is the only GPU id: the programs use the GPU that Windows picks for them, and on laptops with two GPUs
 they ask for the faster one. The work is split into short GPU jobs, but if Windows still

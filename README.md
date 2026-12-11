@@ -13,7 +13,7 @@ OpenMP (`-g -1`).
 ## Download
 
 The [releases](https://github.com/SpaceC4t-dev/tinyframes/releases) have ready-to-run archives for Linux (glibc 2.35 or
-later) and Windows 10/11, x86-64, with the models included.
+later) and Windows 10/11, x86-64, with the models included; `SHA256SUMS` lists their checksums.
 
 ## Build and run
 

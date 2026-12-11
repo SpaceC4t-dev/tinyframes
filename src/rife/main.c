@@ -8,6 +8,7 @@ static const char USAGE[] =
     "Usage: tinyrife -0 infile -1 infile1 -o outfile [options]...\n"
     "       tinyrife -i indir -o outdir [options]...\n\n"
     "  -h                   show this help\n"
+    "  -V                   show the version\n"
     "  -v                   verbose output\n"
     "  -u                   UHD mode: flow at half resolution (faster for 4K, more robust to large motion)\n"
     "  -0 input0-path       input image0 path (jpg/png)\n"
@@ -205,6 +206,7 @@ int main(int argc, char **argv) {
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];
     if (!strcmp(a, "-h")) { fputs(USAGE, stdout); return 0; }
+    if (!strcmp(a, "-V")) { printf("tinyrife %s\n", TF_VERSION); return 0; }
     if (!strcmp(a, "-v")) { o.verbose = 1; continue; }
     if (!strcmp(a, "-u")) { o.uhd = 1; continue; }
     if (a[0] != '-' || !a[1] || a[2] || !strchr("01ionsmgjfb", a[1]) || i + 1 >= argc) die("bad argument: %s\n\n%s", a, USAGE);

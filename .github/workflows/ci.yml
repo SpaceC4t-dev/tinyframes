@@ -118,6 +118,7 @@ jobs:
         with:
           pattern: '*-x64'
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes ./*.tar.gz ./*.zip
+      - run: sha256sum ./*.tar.gz ./*.zip | sed 's| \./| |' > SHA256SUMS
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes ./*.tar.gz ./*.zip SHA256SUMS
         env:
           GH_TOKEN: ${{ github.token }}

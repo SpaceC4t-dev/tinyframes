@@ -25,6 +25,7 @@ Usage: tinyrife -0 infile -1 infile1 -o outfile [options]...
        tinyrife -i indir -o outdir [options]...
 
   -h                   show this help
+  -V                   show the version
   -v                   verbose output
   -u                   UHD mode: flow at half resolution (faster for 4K, more robust to large motion)
   -0 input0-path       input image0 path (jpg/png)

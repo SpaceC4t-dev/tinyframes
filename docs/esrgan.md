@@ -22,6 +22,7 @@ Usage: tinyesrgan -i infile -o outfile [options]...
        tinyesrgan -i indir -o outdir [options]...
 
   -h                   show this help
+  -V                   show the version
   -v                   verbose output (with the GPU: also GPU time per kind of shader)
   -i input-path        input image path (jpg/png) or directory
   -o output-path       output image path (jpg/png) or directory
@@ -29,7 +30,7 @@ Usage: tinyesrgan -i infile -o outfile [options]...
   -t tile-size         tile size (>=32/0=auto, default=0)
   -m model-path        folder with the models (default=models next to the program)
   -n model-name        realesr-animevideov3 (default) | realesrgan-x4plus | realesrgan-x4plus-anime |
-                       realesrnet-x4plus
+                       realesrnet-x4plus (not downloaded by fetch_models.sh)
   -g gpu-id            gpu device to use (-1=cpu, default=auto)
   -j load:proc:save    thread count (default=1:1:2; only the save count has an effect)
   -f format            output image format in directory mode (png/jpg, default=png)

@@ -74,6 +74,11 @@ $B/fake -0 tests/data/exif/o6_upright.png -1 tests/data/exif/o6_upright.png -o "
 check "JPEG EXIF orientation is applied" $PNGDIFF "$T/exif.png" "$T/exif_ref.png" 4
 check "-u is accepted" $B/fake -u -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/u.png"
 check "-h exits 0" $BIN -h
+$BIN -V >"$T/ver" 2>&1 && grep -q "^tinyrife ." "$T/ver" && ok "-V prints the version" || bad "-V prints the version" "$(cat "$T/ver")"
+# the usage in docs/rife.md is the -h output
+$BIN -h | tr -d '\r' >"$T/help"
+sed -n '/^```console$/,/^```$/p' docs/rife.md | sed '1d;$d' >"$T/dochelp"
+cmp -s "$T/help" "$T/dochelp" && ok "docs/rife.md shows the -h output" || bad "docs/rife.md shows the -h output" "differs"
 
 [ -f "$MODEL/flownet.bin" ] || { skp "model tests" "no model at $MODEL: run ./fetch_models.sh"; summary; exit; }
 

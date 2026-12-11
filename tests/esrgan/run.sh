@@ -73,6 +73,11 @@ rejects "rejects unknown options"      "bad argument"    $B/fake -q 1
 rejects "rejects no arguments"         "Usage"           $B/fake
 rejects "rejects a missing GPU id"     "no such GPU"     $B/fake -g 7 -i tests/data/tiny0.png -o "$T/e.png"
 check "-h exits 0" $BIN -h
+$BIN -V >"$T/ver" 2>&1 && grep -q "^tinyesrgan ." "$T/ver" && ok "-V prints the version" || bad "-V prints the version" "$(cat "$T/ver")"
+# the usage in docs/esrgan.md is the -h output
+$BIN -h | tr -d '\r' >"$T/help"
+sed -n '/^```console$/,/^```$/p' docs/esrgan.md | sed '1d;$d' >"$T/dochelp"
+cmp -s "$T/help" "$T/dochelp" && ok "docs/esrgan.md shows the -h output" || bad "docs/esrgan.md shows the -h output" "differs"
 
 [ -f "$MODELS/realesr-animevideov3-x4.bin" ] || { skp "model tests" "no models in $MODELS: run ./fetch_models.sh"; summary; exit; }
 # ---- real models ----
