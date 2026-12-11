@@ -61,6 +61,10 @@ What did not pay off on the Renoir iGPU, so nobody tries it again (`-v` shows GP
 - Other GEMM tilings (32-256 threads per workgroup, 1-4 tiles per thread, 4-16 output channel groups): all slower.
   The trunk is limited by memory bandwidth: its GEMM alone moves about 30 GB/s.
 
+GPU work is submitted about every 100 GFLOP, and a conv with more work than that (the 4x-resolution convs of a large
+tile) is dispatched in bands of rows, so no submission comes near the kernel's job timeout (amdgpu: 2 s); `-v` prints
+the longest single dispatch.
+
 Large images are processed in tiles. animevideov3 pads tiles by its receptive field radius (18 px), so tiling does not
 change its output. The x4plus models have a larger receptive field, so their tiles differ slightly at the seams.
 

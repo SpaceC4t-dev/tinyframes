@@ -69,10 +69,12 @@ typedef struct {
   int block;          /* IFBlock index and stage name, for the profile */
   const char *name;
   GLuint query;       /* timer query, created by the first rife_time_ms() */
+  int flush;          /* submit the work queued so far after this step */
   double ms;          /* GPU time summed over the rife_time_ms() calls */
 } Step;
 
 #define MAX_STEPS 256
+#define FLUSH_FLOPS 100e9   /* submit roughly every 0.1 s of GPU work on a 1 TFLOP/s iGPU */
 
 struct Rife {
   int h, w, H, W; /* image and padded size */
@@ -84,15 +86,18 @@ struct Rife {
   GLuint unpack, pack;
   int block;  /* IFBlock being built (-1: none), stamped on each added step */
   int timed;  /* number of rife_time_ms() calls */
+  double flops;  /* work queued since the last flush, while building */
 };
 
-static Step *add_step(Rife *r, const char *name, GLuint prog, unsigned gx, unsigned gy, unsigned gz) {
+static Step *add_step(Rife *r, const char *name, GLuint prog, unsigned gx, unsigned gy, unsigned gz, double flops) {
   if (r->nsteps >= MAX_STEPS) die("too many steps");
   Step *s = &r->steps[r->nsteps++];
   memset(s, 0, sizeof *s);
   s->prog = prog, s->groups[0] = gx, s->groups[1] = gy, s->groups[2] = gz;
   s->block = r->block, s->name = name;
   s->timestep_loc = glGetUniformLocation(prog, "timestep");
+  r->flops += flops;
+  if (r->flops >= FLUSH_FLOPS) s->flush = 1, r->flops = 0;
   return s;
 }
 
@@ -142,7 +147,7 @@ static void add_conv(Rife *r, const char *name, GLuint in, const Layer *l, GLuin
   GLuint prog = gl_program(SRC_CONV, "#define IC4 %d\n#define S %d\n#define RESID %d\n#define HI %d\n#define WI %d\n"
                            "#define HO %d\n#define WO %d\n#define PX %d\n#define OT %d\n#define LX %d\n#define LY %d\n",
                            ic4, stride, resid, hi, wi, ho, wo, PX, ot, LX, LY);
-  Step *s = add_step(r, name, prog, cdiv(cdiv(wo, PX), LX), cdiv(ho, LY), oc4 / ot);
+  Step *s = add_step(r, name, prog, cdiv(cdiv(wo, PX), LX), cdiv(ho, LY), oc4 / ot, 2.0 * 9 * 16 * ic4 * oc4 * ho * wo);
   s->buf[0] = in, s->buf[1] = wbuf, s->buf[2] = bbuf, s->buf[3] = out;
 }
 
@@ -180,7 +185,7 @@ static Rife *create(int h, int w, const char *model_dir, int uhd) {
     GLuint xin = gl_buffer((size_t)cin4 * hs * ws * 16, NULL);
     GLuint prep = gl_program(SRC_PREP, "#define W %d\n#define H %d\n#define S %d\n#define FIRST %d\n#define WO %d\n#define HO %d\n"
                              "#define NB %d\n%s", W, H, s, first, ws, hs, bi, blocks);
-    add_step(r, "prep", prep, cdiv(ws, 8), cdiv(hs, 8), 1)->buf[3] = xin;
+    add_step(r, "prep", prep, cdiv(ws, 8), cdiv(hs, 8), 1, 0.0)->buf[3] = xin;
 
     GLuint cur = xin;
     int ch = hs, cw = ws, c4 = cin4;
@@ -198,7 +203,8 @@ static Rife *create(int h, int w, const char *model_dir, int uhd) {
     float *dwt = pack_deconv(&B[10]);
     GLuint dprog = gl_program(SRC_DECONV, "#define IC4 %d\n#define HI %d\n#define WI %d\n#define HO %d\n#define WO %d\n"
                               "#define OO %d\n", c4, ch, cw, hs, ws, ro[bi]);
-    Step *ds = add_step(r, "deconv", dprog, cdiv(cw, 8), cdiv(ch, 8), 2);   /* z: output row parity */
+    Step *ds = add_step(r, "deconv", dprog, cdiv(cw, 8), cdiv(ch, 8), 2,   /* z: output row parity */
+                        2.0 * 16 * 4 * c4 * 20 * ch * cw);
     ds->buf[0] = pp[0];
     ds->buf[1] = gl_buffer((size_t)16 * c4 * B[10].outc * 16, dwt);
     ds->buf[2] = gl_buffer(B[10].outc * 4, B[10].b);
@@ -207,7 +213,7 @@ static Rife *create(int h, int w, const char *model_dir, int uhd) {
   }
   r->block = -1;
   GLuint fprog = gl_program(SRC_FINAL, "#define W %d\n#define H %d\n%s", W, H, blocks);
-  add_step(r, "final", fprog, cdiv(W, 8), cdiv(H, 8), 1)->buf[3] = r->out;
+  add_step(r, "final", fprog, cdiv(W, 8), cdiv(H, 8), 1, 0.0)->buf[3] = r->out;
 
   for (int i = 0; i < N_LAYERS; i++) free(L[i].w), free(L[i].b);
   free(L);
@@ -257,6 +263,9 @@ static void rife_run(Rife *r, float timestep, int timed) {
     glDispatchCompute(s->groups[0], s->groups[1], s->groups[2]);
     glMemoryBarrier(GL_ALL_BARRIER_BITS);
     if (timed) glEndQuery(GL_TIME_ELAPSED);
+    /* Mesa queues dispatches into one submission until a sync point, and the kernel kills a submission that runs longer
+     * than its job timeout (amdgpu: 2 s): a 4K frame is about 1 s on an iGPU, so long runs are split by flushing. */
+    if (s->flush) glFlush();
   }
 }
 

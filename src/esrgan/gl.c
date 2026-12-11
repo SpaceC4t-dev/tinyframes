@@ -4,6 +4,8 @@
  * Channel concatenation is a contiguous range of planes, so the RRDB dense blocks write each conv's output straight into
  * its slice of one buffer.
  */
+#include <math.h>
+
 #include "common.h"
 #include "esrgan.h"
 #include "glctx.h"
@@ -29,6 +31,8 @@ typedef struct {
   GLuint prog, buf[8], groups[3];
   int is_output, flush, kind;
   GLint loc_dst_off, loc_valid, loc_dst_w;   /* output steps' uniforms */
+  GLint loc_row0;                            /* direct conv: first workgroup row of this band, -1 if unused */
+  int row0;
   GLuint query;                              /* GL_TIME_ELAPSED, when profiling */
 } Step;
 
@@ -50,6 +54,7 @@ struct Esrgan {
   /* profile: GPU ms per kind of step, summed over all tiles */
   int profiling;
   double kind_ms[NKINDS];
+  double max_ms;   /* longest single dispatch: must stay well under the job timeout */
 };
 
 /* ------------------------------------------------------------------ weights */
@@ -110,12 +115,15 @@ typedef struct {
 
 #define CONV(...) ((Conv){__VA_ARGS__})
 
+static int imin(int a, int b) { return a < b ? a : b; }
+
 static Step *add_step(Esrgan *e, GLuint prog, int kind, int gx, int gy, int gz, double flops) {
   if (e->nsteps >= MAX_STEPS) die("too many steps");
   Step *s = &e->steps[e->nsteps++];
   memset(s, 0, sizeof *s);
   s->prog = prog;
   s->kind = kind;
+  s->loc_row0 = -1;
   s->groups[0] = (GLuint)gx, s->groups[1] = (GLuint)gy, s->groups[2] = (GLuint)gz;
   e->flops += flops;
   if (e->flops >= FLUSH_FLOPS) s->flush = 1, e->flops = 0;
@@ -133,16 +141,26 @@ static void add_conv(Esrgan *e, const Layer *l, Conv c) {
       "#define PX %d\n#define OT %d\n#define LX %d\n#define LY %d\n",
       c.ic4, c.ico, c.h, c.w, c.up2 ? 2 : 1, c.oco, act, c.as != 0 ? (double)c.as : 1.0, c.r1 != 0,
       c.r1s != 0 ? (double)c.r1s : 1.0, c.r2 != 0, c.outmode, PX, ot, LX, LY);
-  Step *s = add_step(e, prog, c.h > e->nh ? K_CONV_HR : K_CONV, cdiv(cdiv(c.w, PX), LX), cdiv(c.h, LY), c.oc4 / ot,
-                     2.0 * 9 * 16 * c.ic4 * c.oc4 * c.h * c.w);
-  s->buf[0] = c.in, s->buf[1] = l->wt, s->buf[2] = l->bias, s->buf[3] = c.out;
-  s->buf[4] = c.r1, s->buf[5] = c.r2, s->buf[6] = l->slope;
-  if (c.outmode == 2) s->buf[7] = e->img;
-  s->is_output = c.outmode != 0;
-  if (s->is_output) {
-    s->loc_dst_off = glGetUniformLocation(prog, "dst_off");
-    s->loc_valid = glGetUniformLocation(prog, "valid");
-    s->loc_dst_w = glGetUniformLocation(prog, "dst_w");
+  /* A conv at 4x resolution over a large tile is too much work for one dispatch (the job timeout below), so it runs in
+   * bands of workgroup rows of at most FLUSH_FLOPS each, with a flush between them. */
+  int rows = cdiv(c.h, LY);
+  double flops = 2.0 * 9 * 16 * c.ic4 * c.oc4 * c.h * c.w;
+  int nbands = imin(rows, (int)ceil(flops / FLUSH_FLOPS)), band = cdiv(rows, nbands);
+  for (int r0 = 0; r0 < rows; r0 += band) {
+    int n = imin(band, rows - r0);
+    Step *s = add_step(e, prog, c.h > e->nh ? K_CONV_HR : K_CONV, cdiv(cdiv(c.w, PX), LX), n, c.oc4 / ot,
+                       flops * n / rows);
+    s->buf[0] = c.in, s->buf[1] = l->wt, s->buf[2] = l->bias, s->buf[3] = c.out;
+    s->buf[4] = c.r1, s->buf[5] = c.r2, s->buf[6] = l->slope;
+    if (c.outmode == 2) s->buf[7] = e->img;
+    s->loc_row0 = glGetUniformLocation(prog, "row0");
+    s->row0 = r0;
+    s->is_output = c.outmode != 0;
+    if (s->is_output) {
+      s->loc_dst_off = glGetUniformLocation(prog, "dst_off");
+      s->loc_valid = glGetUniformLocation(prog, "valid");
+      s->loc_dst_w = glGetUniformLocation(prog, "dst_w");
+    }
   }
 }
 
@@ -288,8 +306,6 @@ static const char *device(const Esrgan *e) {
   return (const char *)glGetString(GL_RENDERER);
 }
 
-static int imin(int a, int b) { return a < b ? a : b; }
-
 static void run_tile(Esrgan *e, int wx, int wy, const int valid[4]) {
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, e->raw_in);
   glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, e->img);
@@ -307,6 +323,7 @@ static void run_tile(Esrgan *e, int wx, int wy, const int valid[4]) {
     for (int b = 0; b < 8; b++)
       if (s->buf[b]) glBindBufferBase(GL_SHADER_STORAGE_BUFFER, b, s->buf[b]);
     glUseProgram(s->prog);
+    if (s->loc_row0 >= 0) glUniform1i(s->loc_row0, s->row0);
     if (s->is_output) {
       glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, e->out);
       glUniform2i(s->loc_dst_off, SCALE * wx, SCALE * wy);
@@ -326,6 +343,7 @@ static void run_tile(Esrgan *e, int wx, int wy, const int valid[4]) {
       GLuint64 ns;
       glGetQueryObjectui64v(e->steps[i].query, GL_QUERY_RESULT, &ns);
       e->kind_ms[e->steps[i].kind] += (double)ns / 1e6;
+      if ((double)ns / 1e6 > e->max_ms) e->max_ms = (double)ns / 1e6;
     }
 }
 
@@ -378,6 +396,7 @@ static void print_profile(const Esrgan *e) {
     if (e->kind_ms[k] > 0)
       fprintf(stderr, "  %-20s %9.1f ms  %3.0f%%\n", kind_name[k], e->kind_ms[k], 100 * e->kind_ms[k] / total);
   fprintf(stderr, "  %-20s %9.1f ms\n", "total", total);
+  fprintf(stderr, "  %-20s %9.1f ms\n", "longest dispatch", e->max_ms);
 }
 
 const EsrganBackend esrgan_gl = {gl_init, create, destroy, device, upscale, profile, print_profile};

@@ -27,10 +27,11 @@ layout(std430, binding = 6) readonly buffer Slope { vec4 slope[]; };
 layout(std430, binding = 7) readonly buffer Img { vec4 img[]; };
 #endif
 const int HP = HI / UP, WP = WI / UP;   // physical input size
+uniform int row0;                       // first workgroup row: large convs are dispatched in bands of rows
 
 void main() {
   int ox0 = int(gl_GlobalInvocationID.x) * PX;
-  int oy = int(gl_GlobalInvocationID.y);
+  int oy = (row0 + int(gl_WorkGroupID.y)) * LY + int(gl_LocalInvocationID.y);
   int og0 = int(gl_WorkGroupID.z) * OT;          // workgroup-uniform -> scalar weight loads
   if (oy >= HI || ox0 >= WI) return;
   vec4 acc[OT][PX];

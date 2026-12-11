@@ -53,12 +53,8 @@ The RRDB trunk is Winograd and bandwidth-bound, the direct convs run near fp32 p
 - Fuse conv_hr and conv_last per output tile through shared memory: saves one pass over a 4x-resolution 64-channel
   buffer, roughly 15 ms of 2.1 s at 256x256.
 
-### 2. Long dispatches (small)
-Each GPU submission must finish within the kernel job timeout (amdgpu: 2 s). Work is flushed every 100 GFLOP, but a
-single conv over a very large tile can still exceed it. Split such dispatches into row bands.
-
-### 3. Features (small)
+### 2. Features (small)
 RealESRGAN_x2plus; realesr-general-x4v3.
 
-### 4. Portability (medium)
+### 3. Portability (medium)
 Verified on one AMD GPU only. Run `make test` on Intel and NVIDIA.
