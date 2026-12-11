@@ -20,9 +20,16 @@ enum { WINO_LX = 64, WINO_PT = 1, WINO_OT = 16 };
 
 typedef struct { GLuint wt, bias, slope; } Layer;
 
+/* kinds of step, for the profile */
+enum { K_CONV, K_CONV_HR, K_WINO_IN, K_WINO_GEMM, K_WINO_OUT, NKINDS };
+static const char *const kind_name[NKINDS] = {"direct conv", "direct conv, 2x/4x", "winograd input", "winograd gemm",
+                                              "winograd output"};
+
 typedef struct {
   GLuint prog, buf[8], groups[3];
-  int is_output, flush;
+  int is_output, flush, kind;
+  GLint loc_dst_off, loc_valid, loc_dst_w;   /* output steps' uniforms */
+  GLuint query;                              /* GL_TIME_ELAPSED, when profiling */
 } Step;
 
 struct Esrgan {
@@ -40,44 +47,34 @@ struct Esrgan {
   /* upload / download buffers for one image size */
   int h, w;
   GLuint raw_in, out, raw_out;
+  /* profile: GPU ms per kind of step, summed over all tiles */
+  int profiling;
+  double kind_ms[NKINDS];
 };
 
 /* ------------------------------------------------------------------ weights */
 
 /* Upload one convolution, packed as wt[oc4][ic4][tap] (direct) or wt[36][oc4][ic4] (Winograd F(4x4, 3x3)) of mat4
- * with column i = input channel and row j = output channel (std430: column major). */
+ * with column i = input channel and row j = output channel (std430: column major). The Winograd weights are 4x larger
+ * than the 3x3 ones, so they are transformed on the GPU (shaders/wino_weights.comp): less to upload, and no slow CPU
+ * pass over them. */
 static void upload(Esrgan *e, const Weights *s, int wino) {
   int oc4 = cdiv(s->outc, 4), ic4 = cdiv(s->inc, 4);
-  float *wt;
+  float *wt = NULL;
   size_t wn;
+  GLuint wbuf;
   if (wino) {
-    static const double G4[6][3] = {
-      { 1.0 / 4,  0,         0       },
-      {-1.0 / 6, -1.0 / 6,  -1.0 / 6 },
-      {-1.0 / 6,  1.0 / 6,  -1.0 / 6 },
-      { 1.0 / 24, 1.0 / 12,  1.0 / 6 },
-      { 1.0 / 24, -1.0 / 12, 1.0 / 6 },
-      { 0,        0,         1       },
-    };
     wn = (size_t)36 * oc4 * ic4 * 16;
-    wt = xmalloc_c(wn * sizeof(float));
-    memset(wt, 0, wn * sizeof(float));
-    for (int o = 0; o < s->outc; o++) {
-      for (int i = 0; i < s->inc; i++) {
-        const float *g = s->w + ((size_t)o * s->inc + i) * 9;
-        double t[6][3];
-        for (int r = 0; r < 6; r++)
-          for (int c = 0; c < 3; c++)
-            t[r][c] = G4[r][0] * g[0 * 3 + c] + G4[r][1] * g[1 * 3 + c] + G4[r][2] * g[2 * 3 + c];
-        for (int r = 0; r < 6; r++) {
-          for (int c = 0; c < 6; c++) {
-            double u = t[r][0] * G4[c][0] + t[r][1] * G4[c][1] + t[r][2] * G4[c][2];
-            int k = r * 6 + c;
-            wt[((((size_t)k * oc4 + o / 4) * ic4 + i / 4) * 4 + i % 4) * 4 + o % 4] = (float)u;
-          }
-        }
-      }
-    }
+    wbuf = gl_buffer(wn * sizeof(float), NULL);
+    GLuint raw = gl_buffer((size_t)s->outc * s->inc * 9 * sizeof(float), s->w);
+    GLuint prog = gl_program(SRC_WINO_WEIGHTS, "#define OC %d\n#define IC %d\n#define OC4 %d\n#define IC4 %d\n",
+                             s->outc, s->inc, oc4, ic4);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, raw);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, wbuf);
+    glUseProgram(prog);
+    glDispatchCompute(cdiv(oc4 * ic4 * 16, 64), 1, 1);
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    glDeleteBuffers(1, &raw);   /* GL keeps it alive until the dispatch is done */
   } else {
     wn = (size_t)oc4 * ic4 * 9 * 16;
     wt = xmalloc_c(wn * sizeof(float));
@@ -86,13 +83,14 @@ static void upload(Esrgan *e, const Weights *s, int wino) {
       for (int i = 0; i < s->inc; i++)
         for (int tap = 0; tap < 9; tap++)
           wt[((((size_t)(o / 4) * ic4 + i / 4) * 9 + tap) * 4 + i % 4) * 4 + o % 4] = s->w[((size_t)o * s->inc + i) * 9 + tap];
+    wbuf = gl_buffer(wn * sizeof(float), wt);
   }
   float *bias = xmalloc_c((size_t)oc4 * 4 * sizeof(float));
   memset(bias, 0, (size_t)oc4 * 4 * sizeof(float));
   memcpy(bias, s->bias, (size_t)s->outc * sizeof(float));
   if (e->nlayers >= MAX_LAYERS) die("too many layers");
   Layer *l = &e->layers[e->nlayers++];
-  l->wt = gl_buffer(wn * sizeof(float), wt);
+  l->wt = wbuf;
   l->bias = gl_buffer((size_t)oc4 * 16, bias);
   l->slope = s->slope ? gl_buffer((size_t)s->outc * sizeof(float), s->slope) : 0;
   free(wt);
@@ -112,11 +110,12 @@ typedef struct {
 
 #define CONV(...) ((Conv){__VA_ARGS__})
 
-static Step *add_step(Esrgan *e, GLuint prog, int gx, int gy, int gz, double flops) {
+static Step *add_step(Esrgan *e, GLuint prog, int kind, int gx, int gy, int gz, double flops) {
   if (e->nsteps >= MAX_STEPS) die("too many steps");
   Step *s = &e->steps[e->nsteps++];
   memset(s, 0, sizeof *s);
   s->prog = prog;
+  s->kind = kind;
   s->groups[0] = (GLuint)gx, s->groups[1] = (GLuint)gy, s->groups[2] = (GLuint)gz;
   e->flops += flops;
   if (e->flops >= FLUSH_FLOPS) s->flush = 1, e->flops = 0;
@@ -134,12 +133,17 @@ static void add_conv(Esrgan *e, const Layer *l, Conv c) {
       "#define PX %d\n#define OT %d\n#define LX %d\n#define LY %d\n",
       c.ic4, c.ico, c.h, c.w, c.up2 ? 2 : 1, c.oco, act, c.as != 0 ? (double)c.as : 1.0, c.r1 != 0,
       c.r1s != 0 ? (double)c.r1s : 1.0, c.r2 != 0, c.outmode, PX, ot, LX, LY);
-  Step *s = add_step(e, prog, cdiv(cdiv(c.w, PX), LX), cdiv(c.h, LY), c.oc4 / ot,
+  Step *s = add_step(e, prog, c.h > e->nh ? K_CONV_HR : K_CONV, cdiv(cdiv(c.w, PX), LX), cdiv(c.h, LY), c.oc4 / ot,
                      2.0 * 9 * 16 * c.ic4 * c.oc4 * c.h * c.w);
   s->buf[0] = c.in, s->buf[1] = l->wt, s->buf[2] = l->bias, s->buf[3] = c.out;
   s->buf[4] = c.r1, s->buf[5] = c.r2, s->buf[6] = l->slope;
   if (c.outmode == 2) s->buf[7] = e->img;
   s->is_output = c.outmode != 0;
+  if (s->is_output) {
+    s->loc_dst_off = glGetUniformLocation(prog, "dst_off");
+    s->loc_valid = glGetUniformLocation(prog, "valid");
+    s->loc_dst_w = glGetUniformLocation(prog, "dst_w");
+  }
 }
 
 static void add_wino_in(Esrgan *e, GLuint in, GLuint vbuf, int h, int w, int ico, int ic4, int vo, int vs) {
@@ -148,7 +152,7 @@ static void add_wino_in(Esrgan *e, GLuint in, GLuint vbuf, int h, int w, int ico
       "#define HI %d\n#define WI %d\n#define ICO %d\n#define VO %d\n#define VS %d\n"
       "#define NTX %d\n#define NTILES %d\n#define LX %d\n",
       h, w, ico, vo, vs, ntx, ntiles, WINO_LX);
-  Step *s = add_step(e, prog, cdiv(ntiles, 32), ic4, 1, 0.0);
+  Step *s = add_step(e, prog, K_WINO_IN, cdiv(ntiles, 32), ic4, 1, 0.0);
   s->buf[0] = in, s->buf[3] = vbuf;
 }
 
@@ -161,7 +165,7 @@ static void add_wino_conv(Esrgan *e, const Layer *l, GLuint vbuf, GLuint mbuf, i
       "#define IC4 %d\n#define OC4 %d\n#define VS %d\n#define NTILES %d\n"
       "#define PT %d\n#define OT %d\n#define LX %d\n",
       c.ic4, c.oc4, vs, ntiles, pt, ot, WINO_LX);
-  Step *gs = add_step(e, gprog, cdiv(ntiles, WINO_LX * pt), 1, 36 * (c.oc4 / ot),
+  Step *gs = add_step(e, gprog, K_WINO_GEMM, cdiv(ntiles, WINO_LX * pt), 1, 36 * (c.oc4 / ot),
                       2.0 * 36 * 16 * c.ic4 * c.oc4 * ntiles);
   gs->buf[0] = vbuf, gs->buf[1] = l->wt, gs->buf[3] = mbuf;
 
@@ -172,7 +176,7 @@ static void add_wino_conv(Esrgan *e, const Layer *l, GLuint vbuf, GLuint mbuf, i
       "#define R2 %d\n#define R2O 0\n",
       c.h, c.w, c.oc4, c.oco, ntx, ntiles, WINO_LX, act, c.as != 0 ? (double)c.as : 1.0,
       c.r1 != 0, c.r1s != 0 ? (double)c.r1s : 1.0, c.r2 != 0);
-  Step *os = add_step(e, oprog, cdiv(ntiles, 32), c.oc4, 1, 0.0);
+  Step *os = add_step(e, oprog, K_WINO_OUT, cdiv(ntiles, 32), c.oc4, 1, 0.0);
   os->buf[0] = mbuf, os->buf[2] = l->bias, os->buf[3] = c.out;
   os->buf[4] = c.r1, os->buf[5] = c.r2, os->buf[6] = l->slope;
 }
@@ -241,6 +245,8 @@ static void build_srvgg(Esrgan *e) {
 
 static void free_net(Esrgan *e) {
   if (!e->nh) return;
+  for (int i = 0; i < e->nsteps; i++)
+    if (e->steps[i].query) glDeleteQueries(1, &e->steps[i].query);
   glDeleteBuffers(e->nact, e->act);
   glDeleteBuffers(1, &e->img);
   gl_programs_clear();
@@ -293,23 +299,34 @@ static void run_tile(Esrgan *e, int wx, int wy, const int valid[4]) {
   glDispatchCompute(cdiv(e->nw, 8), cdiv(e->nh, 8), 1);
   glMemoryBarrier(GL_ALL_BARRIER_BITS);
   for (int i = 0; i < e->nsteps; i++) {
-    const Step *s = &e->steps[i];
+    Step *s = &e->steps[i];
+    if (e->profiling) {
+      if (!s->query) glGenQueries(1, &s->query);
+      glBeginQuery(GL_TIME_ELAPSED, s->query);
+    }
     for (int b = 0; b < 8; b++)
       if (s->buf[b]) glBindBufferBase(GL_SHADER_STORAGE_BUFFER, b, s->buf[b]);
     glUseProgram(s->prog);
     if (s->is_output) {
       glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, e->out);
-      glUniform2i(glGetUniformLocation(s->prog, "dst_off"), SCALE * wx, SCALE * wy);
-      glUniform4i(glGetUniformLocation(s->prog, "valid"), valid[0], valid[1], valid[2], valid[3]);
-      glUniform1i(glGetUniformLocation(s->prog, "dst_w"), SCALE * e->w);
+      glUniform2i(s->loc_dst_off, SCALE * wx, SCALE * wy);
+      glUniform4i(s->loc_valid, valid[0], valid[1], valid[2], valid[3]);
+      glUniform1i(s->loc_dst_w, SCALE * e->w);
     }
     glDispatchCompute(s->groups[0], s->groups[1], s->groups[2]);
     glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    if (e->profiling) glEndQuery(GL_TIME_ELAPSED);
     /* Mesa queues dispatches into one submission until a sync point, and the kernel kills a submission that runs longer
      * than its job timeout (amdgpu: 2 s), so long runs are split by flushing. */
     if (s->flush) glFlush();
   }
   glFinish();
+  if (e->profiling)
+    for (int i = 0; i < e->nsteps; i++) {
+      GLuint64 ns;
+      glGetQueryObjectui64v(e->steps[i].query, GL_QUERY_RESULT, &ns);
+      e->kind_ms[e->steps[i].kind] += (double)ns / 1e6;
+    }
 }
 
 static void upscale(Esrgan *e, const uint8_t *rgb, int w, int h, uint8_t *out) {
@@ -350,4 +367,17 @@ static void upscale(Esrgan *e, const uint8_t *rgb, int w, int h, uint8_t *out) {
   if (glGetError() != GL_NO_ERROR) die("OpenGL error while upscaling a %dx%d image", w, h);
 }
 
-const EsrganBackend esrgan_gl = {gl_init, create, destroy, device, upscale};
+static void profile(Esrgan *e) { e->profiling = 1; }
+
+static void print_profile(const Esrgan *e) {
+  double total = 0;
+  for (int k = 0; k < NKINDS; k++) total += e->kind_ms[k];
+  if (total <= 0) return;
+  fprintf(stderr, "GPU time:\n");
+  for (int k = 0; k < NKINDS; k++)
+    if (e->kind_ms[k] > 0)
+      fprintf(stderr, "  %-20s %9.1f ms  %3.0f%%\n", kind_name[k], e->kind_ms[k], 100 * e->kind_ms[k] / total);
+  fprintf(stderr, "  %-20s %9.1f ms\n", "total", total);
+}
+
+const EsrganBackend esrgan_gl = {gl_init, create, destroy, device, upscale, profile, print_profile};

@@ -22,7 +22,7 @@ Usage: tinyesrgan -i infile -o outfile [options]...
        tinyesrgan -i indir -o outdir [options]...
 
   -h                   show this help
-  -v                   verbose output
+  -v                   verbose output (with the GPU: also GPU time per kind of shader)
   -i input-path        input image path (jpg/png) or directory
   -o output-path       output image path (jpg/png) or directory
   -s scale             upscale ratio (2, 3, 4. default=4)
@@ -48,6 +48,19 @@ Tensors live in SSBOs in a pack4 layout (`vec4[C/4][H][W]`); conv weights are pr
 generic 3x3 conv shader specialised with `#define`s: plane offsets make the RRDB dense-block concatenation free,
 residuals and activations are fused into the conv, and the nearest 2x upsample is folded into its input reads.
 
+The trunk of the RRDB models (x4plus, x4plus-anime: all convs between the first and the upsampling) runs as Winograd
+F(4x4, 3x3) instead: an input transform, a batched GEMM over the 36 transformed positions, and an output transform with
+the activation and residuals fused in. Each dense-block conv transforms only the input planes the previous convs added.
+The weights are transformed on the GPU at load time.
+
+What did not pay off on the Renoir iGPU, so nobody tries it again (`-v` shows GPU time per kind of shader):
+- Winograd for the 64-to-64-channel convs (animevideov3, the x4plus upsampling): the direct shader already runs at
+  about 75% of fp32 peak, and with 64 input channels the transforms cost as much as the GEMM; slower overall.
+- fp16 storage (`packHalf2x16`) of the transformed inputs or of the GEMM output: a third less time in the Winograd
+  shaders, but up to 4 uint8 levels off on x4plus, either way.
+- Other GEMM tilings (32-256 threads per workgroup, 1-4 tiles per thread, 4-16 output channel groups): all slower.
+  The trunk is limited by memory bandwidth: its GEMM alone moves about 30 GB/s.
+
 Large images are processed in tiles. animevideov3 pads tiles by its receptive field radius (18 px), so tiling does not
 change its output. The x4plus models have a larger receptive field, so their tiles differ slightly at the seams.
 
@@ -61,10 +74,13 @@ One image including setup, Ryzen 5 PRO 4650U (6 threads) and its Radeon iGPU:
 
 | model | input | GPU | CPU |
 |---|---|---|---|
-| animevideov3 | 320x180 | 0.11 s | 0.12 s |
-| animevideov3 | 640x480 | 0.48 s | 0.52 s |
-| x4plus-anime | 128x128 | 0.24 s | 0.26 s |
-| x4plus | 128x128 | 0.71 s | 0.67 s |
+| animevideov3 | 320x180 | 0.20 s | 0.13 s |
+| animevideov3 | 640x480 | 0.70 s | 0.56 s |
+| x4plus-anime | 128x128 | 0.32 s | 0.39 s |
+| x4plus | 128x128 | 0.87 s | 1.25 s |
+
+At 256x256, x4plus takes 2.8 s on the GPU; of the 2.1 s of GPU time, the Winograd GEMM is about half and its input and
+output transforms about a fifth each.
 
 ## Accuracy
 

@@ -315,4 +315,4 @@ static void upscale(Esrgan *e, const uint8_t *rgb, int w, int h, uint8_t *out) {
     }
 }
 
-const EsrganBackend esrgan_cpu = {init, create, destroy, device, upscale};
+const EsrganBackend esrgan_cpu = {init, create, destroy, device, upscale, NULL, NULL};

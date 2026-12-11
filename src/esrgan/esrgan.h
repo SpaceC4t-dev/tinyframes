@@ -17,6 +17,10 @@ typedef struct {
   const char *(*device)(const Esrgan *e);   /* what is running it, for logs */
   /* Upscale a w x h image 4x into out (16 * w * h * 3 bytes). */
   void (*upscale)(Esrgan *e, const uint8_t *rgb, int w, int h, uint8_t *out);
+  /* Optional (NULL if the backend has none): from now on, time every stage of upscale(); print_profile() writes the
+   * total time per kind of stage so far to stderr. */
+  void (*profile)(Esrgan *e);
+  void (*print_profile)(const Esrgan *e);
 } EsrganBackend;
 
 extern const EsrganBackend esrgan_gl, esrgan_cpu;

@@ -43,6 +43,7 @@ typedef uint64_t GLuint64;
   X(void, DispatchCompute, (GLuint, GLuint, GLuint)) X(void, MemoryBarrier, (GLbitfield)) X(void, Finish, (void))      \
   X(void, Flush, (void)) X(GLenum, GetError, (void)) X(void, GetInteger64v, (GLenum, GLint64 *))                       \
   X(void, GenQueries, (GLsizei, GLuint *)) X(void, BeginQuery, (GLenum, GLuint)) X(void, EndQuery, (GLenum))           \
+  X(void, DeleteQueries, (GLsizei, const GLuint *))                                                                    \
   X(void, GetQueryObjectui64v, (GLuint, GLenum, GLuint64 *)) X(const unsigned char *, GetString, (GLenum))
 
 #define X(ret, name, args) extern ret(*gl##name) args;

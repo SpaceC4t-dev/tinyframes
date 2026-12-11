@@ -1,0 +1,32 @@
+// Winograd F(4x4, 3x3) weight transform U = G g G^T, run once per conv at load time:
+// g[OC][IC][9] (PyTorch layout) -> wt[36][OC4][IC4] of mat4 (column = input channel, row = output channel), with the
+// padding channels (OC, IC rounded up to multiples of 4) set to zero. One thread per (output, input channel) pair.
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) readonly buffer Raw { float g[]; };
+layout(std430, binding = 3) writeonly buffer Wt { float wt[]; };
+
+const float G[6][3] = float[6][3](
+  float[3]( 1.0 / 4.0,   0.0,          0.0      ),
+  float[3](-1.0 / 6.0,  -1.0 / 6.0,   -1.0 / 6.0),
+  float[3](-1.0 / 6.0,   1.0 / 6.0,   -1.0 / 6.0),
+  float[3]( 1.0 / 24.0,  1.0 / 12.0,   1.0 / 6.0),
+  float[3]( 1.0 / 24.0, -1.0 / 12.0,   1.0 / 6.0),
+  float[3]( 0.0,         0.0,          1.0      ));
+
+void main() {
+  int p = int(gl_GlobalInvocationID.x);
+  if (p >= OC4 * 4 * IC4 * 4) return;
+  int o = p / (IC4 * 4), i = p % (IC4 * 4);
+  float w[9];
+  for (int j = 0; j < 9; j++) w[j] = o < OC && i < IC ? g[(o * IC + i) * 9 + j] : 0.0;
+  float t[6][3];
+  for (int r = 0; r < 6; r++)
+    for (int c = 0; c < 3; c++)
+      t[r][c] = G[r][0] * w[c] + G[r][1] * w[3 + c] + G[r][2] * w[6 + c];
+  for (int r = 0; r < 6; r++)
+    for (int c = 0; c < 6; c++) {
+      int k = r * 6 + c;
+      float u = t[r][0] * G[c][0] + t[r][1] * G[c][1] + t[r][2] * G[c][2];
+      wt[(((k * OC4 + o / 4) * IC4 + i / 4) * 4 + i % 4) * 4 + o % 4] = u;
+    }
+}

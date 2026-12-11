@@ -174,6 +174,7 @@ int main(int argc, char **argv) {
   char *default_models = exe_relative("models");
   Esrgan *e = be->create(o.model_dir ? o.model_dir : default_models, o.model, o.tile);
   if (o.verbose) fprintf(stderr, "device: %s\n", be->device(e));
+  if (o.verbose && be->profile) be->profile(e);
 
   q_init(&l.q, AHEAD);
   pthread_t loader;
@@ -214,6 +215,7 @@ int main(int argc, char **argv) {
   saver_finish(&s);
 
   q_destroy(&l.q);
+  if (o.verbose && be->print_profile) be->print_profile(e);
   be->destroy(e);
   for (int i = 0; i < l.n; i++) free(l.images[i].src), free(l.images[i].dst);
   free(l.images);

@@ -22,5 +22,5 @@ static void upscale(Esrgan *e, const uint8_t *rgb, int w, int h, uint8_t *out) {
       memcpy(out + ((size_t)y * 4 * w + x) * 3, rgb + ((size_t)(y / 4) * w + x / 4) * 3, 3);
 }
 
-const EsrganBackend esrgan_gl = {init, create, destroy, device, upscale};
-const EsrganBackend esrgan_cpu = {init, create, destroy, device, upscale};
+const EsrganBackend esrgan_gl = {init, create, destroy, device, upscale, NULL, NULL};
+const EsrganBackend esrgan_cpu = {init, create, destroy, device, upscale, NULL, NULL};

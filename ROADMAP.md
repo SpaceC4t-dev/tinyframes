@@ -53,10 +53,14 @@ RIFE 4.7-4.26 add a small feature encoder and wider blocks; noticeably better on
 
 ## tinyesrgan
 
-### 1. Speed of x4plus (medium)
-- The upsampling tail (conv_up2, conv_hr, conv_last at 4x resolution, 64 channels) writes a lot of memory; fuse conv_hr
-  and conv_last per output tile through shared memory.
-- Dense-block convs (32 output channels) only get 2 workgroups along z; try OT=8 for those shapes.
+### 1. Speed of the GPU backend (small gains left)
+The RRDB trunk is Winograd and bandwidth-bound, the direct convs run near fp32 peak; see "What did not pay off" in
+`docs/esrgan.md`.
+- Fuse the Winograd output transform into the GEMM so that its output never goes through memory (about 18% of x4plus
+  GPU time is the output transform). Needs a workgroup to cover all 36 positions of its tiles without running out of
+  registers.
+- Fuse conv_hr and conv_last per output tile through shared memory: saves one pass over a 4x-resolution 64-channel
+  buffer, roughly 15 ms of 2.1 s at 256x256.
 
 ### 2. Long dispatches (small)
 Each GPU submission must finish within the kernel job timeout (amdgpu: 2 s). Work is flushed every 100 GFLOP, but a
