@@ -11,8 +11,8 @@ struct Rife {
 
 static const char *init(int gpu_id) { return gpu_id > 0 ? "no such GPU id" : NULL; }
 
-static Rife *create(int h, int w, const char *model_dir) {
-  (void)model_dir;
+static Rife *create(int h, int w, const char *model_dir, int uhd) {
+  (void)model_dir; (void)uhd;
   Rife *r = xmalloc_c(sizeof *r);
   r->count = 0;
   r->nbytes = (size_t)h * w * 3;

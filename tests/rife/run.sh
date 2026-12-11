@@ -67,6 +67,7 @@ rejects "rejects unknown options"           "bad argument"          $B/fake -q 1
 rejects "rejects no arguments"              "Usage"                 $B/fake
 rejects "rejects mismatched frame sizes"    "frame sizes differ"    $B/fake -0 tests/data/tiny0.png -1 tests/data/frame1.png -o "$T/e.png"
 rejects "rejects a missing GPU id"          "no such GPU"           $B/fake -g 7 -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/e.png"
+check "-u is accepted" $B/fake -u -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/u.png"
 check "-h exits 0" $BIN -h
 
 [ -f "$MODEL/flownet.bin" ] || { skp "model tests" "no model at $MODEL: run ./fetch_models.sh"; summary; exit; }
@@ -79,9 +80,10 @@ head -c 4096 /dev/zero > "$T/m_zeros/flownet.bin"
 
 backend() { # name, -g value
   n=$1; g=$2
-  for c in "frames 0.5 frame0 frame1" "odd 0.3 odd0 odd1" "tiny 0.5 tiny0 tiny1"; do
+  # name, timestep, frames, extra option (uhd: padded to 64, every block at half resolution)
+  for c in "frames 0.5 frame0 frame1" "odd 0.3 odd0 odd1" "tiny 0.5 tiny0 tiny1" "uhd 0.5 odd0 odd1 -u"; do
     set -- $c
-    if $BIN -g $g -m "$MODEL" -s $2 -0 tests/data/$3.png -1 tests/data/$4.png -o "$T/${n}_$1.png" >"$T/log" 2>&1; then
+    if $BIN -g $g -m "$MODEL" -s $2 $5 -0 tests/data/$3.png -1 tests/data/$4.png -o "$T/${n}_$1.png" >"$T/log" 2>&1; then
       check "$n $1 matches golden" $PNGDIFF "$T/${n}_$1.png" "tests/rife/golden/${n}_$1.png" 1
     else bad "$n $1" "$(tail -1 "$T/log")"; fi
   done
@@ -103,6 +105,7 @@ else bad "auto mode skips software OpenGL" "$(grep -m1 'device\|backend' "$T/log
 if $BIN -g 0 -m "$MODEL" -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/probe.png" >"$T/log" 2>&1 || ! grep -q "^GPU 0:" "$T/log"; then
   backend gl 0
   check "cpu and gl agree" $PNGDIFF "$T/cpu_frames.png" "$T/gl_frames.png" 1
+  check "cpu and gl agree in UHD mode" $PNGDIFF "$T/cpu_uhd.png" "$T/gl_uhd.png" 1
 else skp "gl" "$(tail -1 "$T/log")"; fi
 
 summary

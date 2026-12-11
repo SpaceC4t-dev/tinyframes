@@ -20,7 +20,7 @@ typedef struct {
 enum { N_BLOCKS = 4, BLOCK_LAYERS = 11, N_LAYERS = N_BLOCKS * BLOCK_LAYERS };
 static const int BLOCK_C[N_BLOCKS] = {192, 128, 96, 64};   /* IFBlock width */
 static const int BLOCK_CIN[N_BLOCKS] = {7, 12, 12, 12};    /* input channels */
-static const int SCALES[N_BLOCKS] = {8, 4, 2, 1};          /* input downscale */
+static const int SCALES[N_BLOCKS] = {8, 4, 2, 1};          /* input downscale (x2 in UHD mode) */
 
 static float half_to_float(uint16_t h) {
   int e = (h >> 10) & 31, m = h & 1023;
@@ -142,10 +142,11 @@ static void add_conv(Rife *r, const char *name, GLuint in, const Layer *l, GLuin
   s->buf[0] = in, s->buf[1] = wbuf, s->buf[2] = bbuf, s->buf[3] = out;
 }
 
-static Rife *create(int h, int w, const char *model_dir) {
+static Rife *create(int h, int w, const char *model_dir, int uhd) {
   Rife *r = calloc(1, sizeof *r);
   if (!r) die("out of memory");
-  r->h = h, r->w = w, r->H = cdiv(h, 32) * 32, r->W = cdiv(w, 32) * 32;
+  int down = uhd ? 2 : 1, pad = 32 * down;   /* block 0 runs at 1/(8 * down), then two stride-2 convs */
+  r->h = h, r->w = w, r->H = cdiv(h, pad) * pad, r->W = cdiv(w, pad) * pad;
   int H = r->H, W = r->W;
   Layer *L = calloc(N_LAYERS, sizeof(Layer));
   if (!L) die("out of memory");
@@ -165,7 +166,7 @@ static Rife *create(int h, int w, const char *model_dir) {
   for (int bi = 0; bi < N_BLOCKS; bi++) {
     const Layer *B = &L[bi * BLOCK_LAYERS];
     r->block = bi;
-    int s = SCALES[bi], first = bi == 0, hs = H / s, ws = W / s, cin4 = first ? 2 : 3;
+    int s = SCALES[bi] * down, first = bi == 0, hs = H / s, ws = W / s, cin4 = first ? 2 : 3;
     GLuint xin = gl_buffer((size_t)cin4 * hs * ws * 16, NULL);
     GLuint prep = gl_program(SRC_PREP, "#define W %d\n#define H %d\n#define S %d\n#define FIRST %d\n#define WO %d\n#define HO %d\n",
                              W, H, s, first, ws, hs);

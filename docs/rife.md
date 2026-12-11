@@ -26,6 +26,7 @@ Usage: tinyrife -0 infile -1 infile1 -o outfile [options]...
 
   -h                   show this help
   -v                   verbose output
+  -u                   UHD mode: flow at half resolution (faster for 4K, more robust to large motion)
   -0 input0-path       input image0 path (jpg/png)
   -1 input1-path       input image1 path (jpg/png)
   -i input-path        input image directory (jpg/png)
@@ -39,8 +40,7 @@ Usage: tinyrife -0 infile -1 infile1 -o outfile [options]...
   -b runs              pair mode: also time this many interpolations
 ```
 
-Differences from rife-ncnn-vulkan: only the v4.6 model, no webp, no TTA or UHD modes (`-x`, `-z`, `-u`), one device at
-a time. With `-g` unset the GPU is used, falling back to the CPU.
+Differences from rife-ncnn-vulkan: only the v4.6 model, no webp, no TTA modes (`-x`, `-z`), one device at a time. With `-g` unset the GPU is used, falling back to the CPU.
 
 ## Implementation
 
@@ -86,6 +86,16 @@ GL time per frame, AMD Renoir iGPU (Radeon Vega, Mesa 26.2):
 | 960x540 | **66.5 ms** | 99.9 ms |
 | 1280x720 | **110.8 ms** | 184.1 ms |
 | 1920x1080 | **249.7 ms** | 462.1 ms |
+
+UHD mode (`-u`) is Practical-RIFE's `scale = 0.5`: every IFBlock runs at half its usual resolution (scales 16, 8, 4, 2,
+frames padded to a multiple of 64) and only the final warp is at full resolution. Both backends match the PyTorch
+reference with `scale=0.5` within 1 uint8 level. Its output differs from normal mode (it is a different, coarser flow
+estimate), so use it where normal mode is too slow or the motion is too large. Time per frame on the same machine:
+
+| resolution | GL | GL `-u` | CPU | CPU `-u` |
+|---|---|---|---|---|
+| 1920x1080 | 244 ms | 74 ms | 305 ms | 142 ms |
+| 3840x2160 | 1005 ms | 300 ms | 1181 ms | 562 ms |
 
 CPU time per frame against the same graph in stock PyTorch (same weights; torch 2.15.0+cpu from pip, with oneDNN),
 mean ms, Ryzen 5 4650U (6C/12T, Zen 2):

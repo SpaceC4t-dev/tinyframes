@@ -1331,20 +1331,21 @@ static void warpdown_forward(const WarpSrc *src, int n_src, float scale, Tensor 
 enum { NBLK = 4 };
 static const int BLK_C[NBLK]     = { 192, 128, 96, 64 };   /* IFBlock width */
 static const int BLK_CIN[NBLK]   = {   7,  12, 12, 12 };   /* input channels */
-static const int BLK_SCALE[NBLK] = {   8,   4,  2,  1 };   /* input downscale */
+static const int BLK_SCALE[NBLK] = {   8,   4,  2,  1 };   /* input downscale (x2 in UHD mode) */
 
 enum { P_PREP, P_IFBLOCK, P_UPDATE, P_MERGE, P_N };
 static const char *const P_NAMES[P_N] = { "prep (resample/warp)", "ifblocks", "update (flow, mask)", "merge" };
 
 struct Rife {
   int iw, ih;               /* frame size */
-  int w, h;                 /* padded to a multiple of 32 */
+  int w, h;                 /* padded to a multiple of 32 (64 in UHD mode) */
+  int down;                 /* 2 in UHD mode: every block at half its usual resolution */
   int count;                /* frames pushed */
   float timestep;           /* the value tmap is filled with */
   Tensor img0, img1, tmap;  /* the last two frames (3 ch each) and the timestep (1 ch), at w x h */
-  Tensor x[NBLK];           /* IFBlock inputs (padded tensors): 7 ch @1/8, then 12 ch @1/4, 1/2, 1/1 */
+  Tensor x[NBLK];           /* IFBlock inputs (padded tensors): 7 ch @1/8, then 12 ch @1/4, 1/2, 1/1 (UHD: half) */
   Tensor tmp[NBLK];         /* IFBlock outputs: 6 ch = flow (4) + mask (1) + unused, at the input size */
-  Tensor up[NBLK - 1];      /* tmp[0..2] resampled to full size */
+  Tensor up[NBLK];          /* tmp[] resampled to full size, for the blocks not at full size */
   Tensor flow[NBLK];        /* accumulated flow after each block: (f0x, f0y, f1x, f1y) at full size */
   Tensor mask[NBLK];        /* accumulated mask logit after each block (mask[0] is a view of up[0]) */
   Tensor out;               /* 3 ch */
@@ -1376,6 +1377,8 @@ static double lap(Rife *n, int phase, double since) {
  *   block 2 (s=2)  same, at 1/2 scale
  *   block 3 (s=1)  same, at full scale; its output is added without resampling
  *
+ * UHD mode doubles every s (16, 8, 4, 2), so block 3 is resampled like the others.
+ *
  * Finally out = warp(img0, flow[0:2]) * sigmoid(mask) + warp(img1, flow[2:4]) * (1 - sigmoid(mask)).
  */
 static void net_forward(Rife *n, float timestep) {
@@ -1386,7 +1389,7 @@ static void net_forward(Rife *n, float timestep) {
   }
   double t = now_ms();
   for (int b = 0; b < NBLK; b++) {
-    int s = BLK_SCALE[b];
+    int s = BLK_SCALE[b] * n->down;
     Tensor *x = &n->x[b];
 
     /* ---- assemble the block input ---- */
@@ -1395,7 +1398,7 @@ static void net_forward(Rife *n, float timestep) {
       interp_forward(&n->img0, &a, 1.0f / s);
       interp_forward(&n->img1, &c, 1.0f / s);
       interp_forward(&n->tmap, &tt, 1.0f / s);
-    } else if (b < NBLK - 1) {
+    } else if (s > 1) {
       Tensor f0 = tensor_view(&n->flow[b - 1], 0, 2), f1 = tensor_view(&n->flow[b - 1], 2, 2);
       WarpSrc src[4] = { { &n->img0, &f0 }, { &n->img1, &f1 }, { &n->tmap, NULL }, { &n->mask[b - 1], NULL } };
       Tensor warped = tensor_view(x, 0, 8), flow = tensor_view(x, 8, 4);
@@ -1419,7 +1422,7 @@ static void net_forward(Rife *n, float timestep) {
 
     /* ---- accumulate the block's residual flow and mask ---- */
     Tensor res_flow = tensor_view(&n->tmp[b], 0, 4), res_mask = tensor_view(&n->tmp[b], 4, 1);
-    if (b < NBLK - 1) {
+    if (s > 1) {
       interp_forward(&n->tmp[b], &n->up[b], (float)s);
       res_flow = tensor_view(&n->up[b], 0, 4);
       res_mask = tensor_view(&n->up[b], 4, 1);
@@ -1427,7 +1430,7 @@ static void net_forward(Rife *n, float timestep) {
     if (b == 0) {
       scale_forward(&res_flow, &n->flow[0], (float)s);
     } else {
-      if (b < NBLK - 1) axpby_forward(&n->flow[b - 1], &res_flow, &n->flow[b], 1.0f, (float)s);
+      if (s > 1) axpby_forward(&n->flow[b - 1], &res_flow, &n->flow[b], 1.0f, (float)s);
       else              add_forward(&n->flow[b - 1], &res_flow, &n->flow[b]);
       add_forward(&n->mask[b - 1], &res_mask, &n->mask[b]);
     }
@@ -1447,10 +1450,11 @@ static const char *cpu_init(int gpu_id) {
   return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") ? NULL : "the CPU backend needs AVX2 and FMA";
 }
 
-static Rife *cpu_create(int ih, int iw, const char *model_dir) {
+static Rife *cpu_create(int ih, int iw, const char *model_dir, int uhd) {
   Rife *n = (Rife *)xzalloc(sizeof(Rife));
-  int w = (iw + 31) / 32 * 32, h = (ih + 31) / 32 * 32;
-  n->iw = iw; n->ih = ih; n->w = w; n->h = h;
+  int down = uhd ? 2 : 1, pad = 32 * down;   /* block 0 runs at 1/(8 * down), then two stride-2 convs */
+  int w = (iw + pad - 1) / pad * pad, h = (ih + pad - 1) / pad * pad;
+  n->iw = iw; n->ih = ih; n->w = w; n->h = h; n->down = down;
   n->timestep = -1.0f;
   snprintf(n->backend, sizeof n->backend, "CPU, AVX2, %d threads", omp_get_max_threads());
 
@@ -1467,11 +1471,11 @@ static Rife *cpu_create(int ih, int iw, const char *model_dir) {
   n->img1 = tensor_make(w, h, 3);
   n->tmap = tensor_make(w, h, 1);
   for (int b = 0; b < NBLK; b++) {
-    int s = BLK_SCALE[b];
+    int s = BLK_SCALE[b] * down;
     n->x[b] = tensor_make_padded(w / s, h / s, BLK_CIN[b]);
     n->tmp[b] = tensor_make(w / s, h / s, 6);
     n->flow[b] = tensor_make(w, h, 4);
-    if (b < NBLK - 1) n->up[b] = tensor_make(w, h, 6);
+    if (s > 1) n->up[b] = tensor_make(w, h, 6);
     if (b > 0) n->mask[b] = tensor_make(w, h, 1);
     ifblock_prepare(n->blk[b], w / s, h / s);
   }
@@ -1493,7 +1497,7 @@ static void cpu_destroy(Rife *n) {
   tensor_free(&n->img0); tensor_free(&n->img1); tensor_free(&n->tmap); tensor_free(&n->out);
   for (int b = 0; b < NBLK; b++) {
     tensor_free(&n->x[b]); tensor_free(&n->tmp[b]); tensor_free(&n->flow[b]);
-    if (b < NBLK - 1) tensor_free(&n->up[b]);
+    tensor_free(&n->up[b]);   /* no-op for a block at full size */
     if (b > 0) tensor_free(&n->mask[b]);
     ifblock_free(n->blk[b]);
   }

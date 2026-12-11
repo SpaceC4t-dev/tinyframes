@@ -9,6 +9,7 @@ static const char USAGE[] =
     "       tinyrife -i indir -o outdir [options]...\n\n"
     "  -h                   show this help\n"
     "  -v                   verbose output\n"
+    "  -u                   UHD mode: flow at half resolution (faster for 4K, more robust to large motion)\n"
     "  -0 input0-path       input image0 path (jpg/png)\n"
     "  -1 input1-path       input image1 path (jpg/png)\n"
     "  -i input-path        input image directory (jpg/png)\n"
@@ -23,7 +24,7 @@ static const char USAGE[] =
 
 typedef struct {
   const char *in0, *in1, *indir, *out, *model, *format;
-  int numframe, gpu, auto_gpu, save_threads, verbose, bench;
+  int numframe, gpu, auto_gpu, save_threads, verbose, bench, uhd;
   float timestep;
 } Options;
 
@@ -52,7 +53,7 @@ static void run_pair(const Options *o) {
   if (!path_ext(o->out)) die("output must end in .png or .jpg: %s", o->out);
 
   const RifeBackend *be = open_backend(o);
-  Rife *r = be->create(h, w, o->model);
+  Rife *r = be->create(h, w, o->model, o->uhd);
   if (o->verbose) fprintf(stderr, "backend: %s\n", be->name(r));
   uint8_t *out = xmalloc_c((size_t)h * w * 3);
   be->push(r, a);
@@ -117,7 +118,7 @@ static void run_dir(const Options *o) {
   if (same_file(o->indir, o->out)) die("input and output directory are the same: outputs would overwrite inputs");
 
   const RifeBackend *be = open_backend(o);
-  Rife *r = be->create(l.h, l.w, o->model);
+  Rife *r = be->create(l.h, l.w, o->model, o->uhd);
   if (o->verbose) fprintf(stderr, "backend: %s\n", be->name(r));
   size_t nbytes = (size_t)l.h * l.w * 3;
 
@@ -183,6 +184,7 @@ int main(int argc, char **argv) {
     const char *a = argv[i];
     if (!strcmp(a, "-h")) { fputs(USAGE, stdout); return 0; }
     if (!strcmp(a, "-v")) { o.verbose = 1; continue; }
+    if (!strcmp(a, "-u")) { o.uhd = 1; continue; }
     if (a[0] != '-' || !a[1] || a[2] || !strchr("01ionsmgjfb", a[1]) || i + 1 >= argc) die("bad argument: %s\n\n%s", a, USAGE);
     const char *v = argv[++i];
     int ok = 1;
