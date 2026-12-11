@@ -73,6 +73,7 @@ $B/fake -0 tests/data/exif/o6.jpg -1 tests/data/exif/o6.jpg -o "$T/exif.png" >/d
 $B/fake -0 tests/data/exif/o6_upright.png -1 tests/data/exif/o6_upright.png -o "$T/exif_ref.png" >/dev/null 2>&1
 check "JPEG EXIF orientation is applied" $PNGDIFF "$T/exif.png" "$T/exif_ref.png" 4
 check "-u is accepted" $B/fake -u -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/u.png"
+check "-x -z are accepted" $B/fake -x -z -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/xz.png"
 check "-h exits 0" $BIN -h
 $BIN -V >"$T/ver" 2>&1 && grep -q "^tinyrife ." "$T/ver" && ok "-V prints the version" || bad "-V prints the version" "$(cat "$T/ver")"
 # the usage in docs/rife.md is the -h output
@@ -90,10 +91,11 @@ head -c 4096 /dev/zero > "$T/m_zeros/flownet.bin"
 
 backend() { # name, -g value
   n=$1; g=$2
-  # name, timestep, frames, extra option (uhd: padded to 64, every block at half resolution)
-  for c in "frames 0.5 frame0 frame1" "odd 0.3 odd0 odd1" "tiny 0.5 tiny0 tiny1" "uhd 0.5 odd0 odd1 -u"; do
+  # name, timestep, frames, extra options (uhd: padded to 64, every block at half resolution; tta: both TTA modes, on a
+  # frame that is not square, so the transposed variants have a shape of their own)
+  for c in "frames 0.5 frame0 frame1" "odd 0.3 odd0 odd1" "tiny 0.5 tiny0 tiny1" "uhd 0.5 odd0 odd1 -u" "tta 0.3 odd0 odd1 -x -z"; do
     set -- $c
-    if $BIN -g $g -m "$MODEL" -s $2 $5 -0 tests/data/$3.png -1 tests/data/$4.png -o "$T/${n}_$1.png" >"$T/log" 2>&1; then
+    if $BIN -g $g -m "$MODEL" -s $2 $5 $6 -0 tests/data/$3.png -1 tests/data/$4.png -o "$T/${n}_$1.png" >"$T/log" 2>&1; then
       check "$n $1 matches golden" $PNGDIFF "$T/${n}_$1.png" "tests/rife/golden/${n}_$1.png" 1
     else bad "$n $1" "$(tail -1 "$T/log")"; fi
   done
@@ -110,9 +112,9 @@ backend cpu -1
 # the PyTorch reference (optional: needs torch, numpy and Pillow)
 PYTHON=${PYTHON:-python3}
 if $PYTHON -c "import torch, numpy, PIL" >/dev/null 2>&1; then
-  for c in "frames 0.5 frame0 frame1 1" "odd 0.3 odd0 odd1 1" "uhd 0.5 odd0 odd1 0.5"; do
+  for c in "frames 0.5 frame0 frame1 1" "odd 0.3 odd0 odd1 1" "uhd 0.5 odd0 odd1 0.5" "tta 0.3 odd0 odd1 1 xz"; do
     set -- $c
-    if $PYTHON tests/rife/reference.py "$MODEL" tests/data/$3.png tests/data/$4.png "$T/ref_$1.png" $5 $2 >"$T/log" 2>&1; then
+    if $PYTHON tests/rife/reference.py "$MODEL" tests/data/$3.png tests/data/$4.png "$T/ref_$1.png" $5 $2 $6 >"$T/log" 2>&1; then
       check "cpu $1 matches the PyTorch reference" $PNGDIFF "$T/cpu_$1.png" "$T/ref_$1.png" 1
     else bad "PyTorch reference $1" "$(tail -1 "$T/log")"; fi
   done
@@ -126,6 +128,7 @@ if $BIN -g 0 -m "$MODEL" -0 tests/data/tiny0.png -1 tests/data/tiny1.png -o "$T/
   backend gl 0
   check "cpu and gl agree" $PNGDIFF "$T/cpu_frames.png" "$T/gl_frames.png" 1
   check "cpu and gl agree in UHD mode" $PNGDIFF "$T/cpu_uhd.png" "$T/gl_uhd.png" 1
+  check "cpu and gl agree with TTA" $PNGDIFF "$T/cpu_tta.png" "$T/gl_tta.png" 1
 else skp "gl" "$(tail -1 "$T/log")"; fi
 
 summary

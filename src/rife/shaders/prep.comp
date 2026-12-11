@@ -19,7 +19,13 @@ void main() {
     a += vec4(p0.rgb, p1.r); b += vec4(p1.gb, timestep, 0.0);
 #else
     vec4 f; float m;
+#if TTA
+    ivec2 cp = to_canon(x, y, CW, CH);
+    flow_mask(cp.x, cp.y, NB, f, m);
+    f = flow_to_variant(f), m *= mask_sign();
+#else
     flow_mask(x, y, NB, f, m);
+#endif
     vec3 w0 = warp0(x, y, f.xy), w1 = warp1(x, y, f.zw);
     a += vec4(w0, w1.r); b += vec4(w1.gb, timestep, m); c += f;
 #endif

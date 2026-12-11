@@ -30,6 +30,7 @@ rejects() { # description, expected message, command...
 check "single file" $B/fake -i tests/data/tiny0.png -o "$T/a.png"
 for s in 2 3; do check "-s $s" $B/fake -s $s -i tests/data/tiny0.png -o "$T/s$s.png"; done
 check "jpg output" $B/fake -i tests/data/tiny0.png -o "$T/a.jpg"
+check "-x is accepted" $B/fake -x -i tests/data/tiny0.png -o "$T/x.png"
 check "jpg input" $B/fake -i "$T/a.jpg" -o "$T/b.png"
 colortype() { od -An -tu1 -j25 -N1 "$1" | tr -d ' '; }   # PNG header: 2 = RGB, 6 = RGBA
 # EXIF orientation: oN.jpg is stored with orientation N, oN_upright.png is it turned upright by PIL (JPEG decoders differ
@@ -98,6 +99,13 @@ backend() { # name, -g value
   check "$b tiled equals untiled" $PNGDIFF "$T/${b}_whole.png" "$T/${b}_tiled.png" 1
   check "$b directory with changing image sizes" $run -m "$MODELS" -i "$S" -o "$T/real_$b"
   check "$b size change does not affect results" $PNGDIFF "$T/real_$b/x.png" "$T/${b}_realesr-animevideov3.png" 0
+  # TTA: golden, and tiled (windows that are not square: the transposed variants have a shape of their own) must equal
+  # untiled, as without TTA
+  if $TO $run -x -m "$MODELS" -i tests/data/odd0.png -o "$T/${b}_tta.png" >"$T/log" 2>&1; then
+    check "$b -x matches golden" $PNGDIFF "$T/${b}_tta.png" tests/esrgan/golden/realesr-animevideov3-tta.png 1
+  else bad "$b -x" "$(tail -1 "$T/log")"; fi
+  $run -x -m "$MODELS" -t 48 -i tests/data/odd0.png -o "$T/${b}_tta_tiled.png" >/dev/null 2>&1
+  check "$b -x tiled equals untiled" $PNGDIFF "$T/${b}_tta.png" "$T/${b}_tta_tiled.png" 1
 
   rejects "$b rejects a truncated model"   "truncated"                $run -m "$T/m_trunc" -i tests/data/tiny0.png -o "$T/r.png"
   rejects "$b rejects trailing model data" "unexpected trailing data" $run -m "$T/m_trail" -i tests/data/tiny0.png -o "$T/r.png"

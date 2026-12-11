@@ -714,6 +714,7 @@ typedef struct IFBlock {
   int G, S;              /* tile groups per task, OC splits */
   int global;            /* 3-phase Winograd (few tiles, big weights) */
   float *gV, *gM;        /* its buffers */
+  int shared;            /* a copy for another input size (TTA): the weights belong to the original */
 } IFBlock;
 
 /* Per-thread Winograd workspace */
@@ -1099,17 +1100,19 @@ static void ifblock_prepare(IFBlock *B, int in_w, int in_h) {
    * F(4x4). Use it while its weights stay well inside one L3 slice; on Zen 2
    * (4 MB slices) this picks F(6x6) for <= 96 ch, which measured faster, and
    * F(4x4) for 128/192 ch, where F(6x6) measured slower. */
-  size_t u6 = (size_t)64 * C * C * sizeof(float);
-  B->m = u6 * 10 <= g_cache.l3_slice * 6 ? 6 : 4;
-  const char *tenv = getenv("RIFE_WINO_TILE");
-  if (tenv) B->m = atoi(tenv) == 4 ? 4 : 6;
-  B->K = (B->m + 2) * (B->m + 2);
-  int m = B->m, K = B->K;
-  for (int i = 0; i < 8; i++) {
-    B->U[i] = wino_weights(B->res_w[i], C, C, m);
-    free64(B->res_w[i]);
-    B->res_w[i] = NULL;
+  if (!B->U[0]) {   /* a copy keeps the original's tile size and weights */
+    size_t u6 = (size_t)64 * C * C * sizeof(float);
+    B->m = u6 * 10 <= g_cache.l3_slice * 6 ? 6 : 4;
+    const char *tenv = getenv("RIFE_WINO_TILE");
+    if (tenv) B->m = atoi(tenv) == 4 ? 4 : 6;
+    B->K = (B->m + 2) * (B->m + 2);
+    for (int i = 0; i < 8; i++) {
+      B->U[i] = wino_weights(B->res_w[i], C, C, B->m);
+      free64(B->res_w[i]);
+      B->res_w[i] = NULL;
+    }
   }
+  int m = B->m, K = B->K;
   int T = ((H2 + m - 1) / m) * ((W2 + m - 1) / m), NG = (T + 5) / 6;
   size_t act_bytes = (size_t)C * B->x.PH * B->x.PW * sizeof(float);
   B->nt_out = act_bytes > g_cache.l3_total;   /* can't stay cached anyway: skip the RFO */
@@ -1160,6 +1163,16 @@ static void ifblock_prepare(IFBlock *B, int in_w, int in_h) {
   if (getenv("RIFE_VERBOSE"))
     printf("IFBlock c=%d %dx%d: F(%dx%d,3x3) G=%d S=%d %s%s\n", C, W2, H2, B->m, B->m, B->G, B->S,
            B->global ? "3-phase" : "tiled", B->nt_out ? " streaming-stores" : "");
+}
+
+/* The same block (shared weights) with its own buffers for an in_w x in_h input. */
+static IFBlock *ifblock_copy(const IFBlock *B, int in_w, int in_h) {
+  IFBlock *T = (IFBlock *)xmalloc(sizeof(IFBlock));
+  *T = *B;
+  T->shared = 1;
+  T->gV = T->gM = NULL;
+  ifblock_prepare(T, in_w, in_h);
+  return T;
 }
 
 static void ifblock_forward(IFBlock *B, const Tensor *in, Tensor *out) {
@@ -1338,8 +1351,9 @@ static const int BLK_C[NBLK]     = { 192, 128, 96, 64 };   /* IFBlock width */
 static const int BLK_CIN[NBLK]   = {   7,  12, 12, 12 };   /* input channels */
 static const int BLK_SCALE[NBLK] = {   8,   4,  2,  1 };   /* input downscale (x2 in UHD mode) */
 
-enum { P_PREP, P_IFBLOCK, P_UPDATE, P_MERGE, P_N };
-static const char *const P_NAMES[P_N] = { "prep (resample/warp)", "ifblocks", "update (flow, mask)", "merge" };
+enum { P_PREP, P_IFBLOCK, P_TTA, P_UPDATE, P_MERGE, P_N };
+static const char *const P_NAMES[P_N] = { "prep (resample/warp)", "ifblocks", "tta (orient, average)", "update (flow, mask)",
+                                          "merge" };
 
 struct Rife {
   int iw, ih;               /* frame size */
@@ -1355,6 +1369,13 @@ struct Rife {
   Tensor mask[NBLK];        /* accumulated mask logit after each block (mask[0] is a view of up[0]) */
   Tensor out;               /* 3 ch */
   IFBlock *blk[NBLK];
+  /* TTA (see tta_forward): nspatial (1 or 8) orientations x ntemporal (1 or 2) frame orders. Per variant: the frames,
+   * timestep, flow and mask in its orientation (v*), and each block's output (vout); a transposed variant of a frame
+   * that is not square has its own block inputs, outputs and buffers (*T, else aliases). */
+  int nspatial, ntemporal;
+  float vtimestep;
+  Tensor vimg0, vimg1, vtmap, vflow, vmask, vout[NBLK], xT[NBLK], voutT[NBLK];
+  IFBlock *blkT[NBLK];
   double prof[P_N];         /* time per phase, summed over `runs` forward passes */
   int runs, timing;
   char backend[64];
@@ -1370,6 +1391,124 @@ static double lap(Rife *n, int phase, double since) {
   double t = now_ms();
   n->prof[phase] += t - since;
   return t;
+}
+
+/* What a block reads besides its own buffers: the frames and timestep map, and the flow and mask after the previous
+ * block (unused by block 0). */
+typedef struct {
+  const Tensor *img0, *img1, *tmap, *flow, *mask;
+} BlockIn;
+
+/* Assemble block b's input x from `in` and run the block into out (6 ch at x's size). */
+static void block_forward(Rife *n, int b, const BlockIn *in, Tensor *x, IFBlock *blk, Tensor *out, double *t) {
+  int s = BLK_SCALE[b] * n->down;
+  if (b == 0) {
+    Tensor a = tensor_view(x, 0, 3), c = tensor_view(x, 3, 3), tt = tensor_view(x, 6, 1);
+    interp_forward(in->img0, &a, 1.0f / s);
+    interp_forward(in->img1, &c, 1.0f / s);
+    interp_forward(in->tmap, &tt, 1.0f / s);
+  } else if (s > 1) {
+    Tensor f0 = tensor_view(in->flow, 0, 2), f1 = tensor_view(in->flow, 2, 2);
+    WarpSrc src[4] = { { in->img0, &f0 }, { in->img1, &f1 }, { in->tmap, NULL }, { in->mask, NULL } };
+    Tensor warped = tensor_view(x, 0, 8), flow = tensor_view(x, 8, 4);
+    warpdown_forward(src, 4, 1.0f / s, &warped);
+    interp_forward(in->flow, &flow, 1.0f / s);
+    scale_forward(&flow, &flow, 1.0f / s);
+  } else {   /* full scale: nothing to downscale, so warp straight into the input */
+    Tensor f0 = tensor_view(in->flow, 0, 2), f1 = tensor_view(in->flow, 2, 2);
+    Tensor w0 = tensor_view(x, 0, 3), w1 = tensor_view(x, 3, 3);
+    Tensor tt = tensor_view(x, 6, 1), mk = tensor_view(x, 7, 1), fl = tensor_view(x, 8, 4);
+    warp_forward(in->img0, &f0, &w0);
+    warp_forward(in->img1, &f1, &w1);
+    copy_into_padded(in->tmap, &tt);
+    copy_into_padded(in->mask, &mk);
+    copy_into_padded(in->flow, &fl);
+  }
+  *t = lap(n, P_PREP, *t);
+  ifblock_forward(blk, x, out);
+  *t = lap(n, P_IFBLOCK, *t);
+}
+
+/* ---- TTA ----
+ * A variant v sees the frames flipped (bit 0: x, bit 1: y), then transposed (bit 2), and with VSWAP the frames swapped
+ * at 1 - timestep. Its flow vectors change with it (and swap places with the frames), and the mask logit, which
+ * weights frame 0, changes sign with the swap. */
+enum { VSWAP = 8 };
+
+/* the canonical pixel of variant pixel (u, v), in a cw x ch canonical grid */
+static inline size_t tta_canon(int t, int u, int v, int cw, int ch) {
+  int x = t & 4 ? v : u, y = t & 4 ? u : v;
+  if (t & 1) x = cw - 1 - x;
+  if (t & 2) y = ch - 1 - y;
+  return (size_t)y * cw + x;
+}
+
+/* Map between the canonical orientation and variant t, channel by channel: channels [0, 4) of a tensor with flow are
+ * the two flow vectors, channel `maskc` (-1: none) a mask logit. to_variant: dst (variant) = src (canonical); else
+ * dst (canonical) = src (variant) * wgt, added to dst unless `first`. The variant's size is the canonical one,
+ * transposed if t & 4. */
+static void tta_map(const Tensor *src, Tensor *dst, int t, int flow, int maskc, int to_variant, float wgt, int first) {
+  const Tensor *cn = to_variant ? src : dst;
+  int cw = cn->w, ch = cn->h, vw = t & 4 ? ch : cw, vh = t & 4 ? cw : ch, C = src->c;
+  size_t plane = (size_t)cw * ch;
+  assert(!src->is_padded && !dst->is_padded && src->c == dst->c && C <= 8);
+  float sx = t & 1 ? -1.0f : 1.0f, sy = t & 2 ? -1.0f : 1.0f, sm = t & VSWAP ? -1.0f : 1.0f;
+  #pragma omp parallel for schedule(static)
+  for (int v = 0; v < vh; v++)
+    for (int u = 0; u < vw; u++) {
+      size_t ci = tta_canon(t, u, v, cw, ch), vi = (size_t)v * vw + u;
+      size_t si = to_variant ? ci : vi, di = to_variant ? vi : ci;
+      float a[8];
+      for (int c = 0; c < C; c++) a[c] = src->data[c * plane + si];
+      if (maskc >= 0) a[maskc] *= sm;
+      if (flow) {
+        float f[4] = { a[0], a[1], a[2], a[3] };
+        if (to_variant) {   /* swap the frames, flip, then transpose */
+          if (t & VSWAP) f[0] = a[2], f[1] = a[3], f[2] = a[0], f[3] = a[1];
+          f[0] *= sx, f[1] *= sy, f[2] *= sx, f[3] *= sy;
+          if (t & 4) { float q = f[0]; f[0] = f[1], f[1] = q; q = f[2]; f[2] = f[3], f[3] = q; }
+          for (int c = 0; c < 4; c++) a[c] = f[c];
+        } else {            /* the inverse: transpose, flip, swap */
+          if (t & 4) { float q = f[0]; f[0] = f[1], f[1] = q; q = f[2]; f[2] = f[3], f[3] = q; }
+          f[0] *= sx, f[1] *= sy, f[2] *= sx, f[3] *= sy;
+          if (t & VSWAP) a[0] = f[2], a[1] = f[3], a[2] = f[0], a[3] = f[1];
+          else for (int c = 0; c < 4; c++) a[c] = f[c];
+        }
+      }
+      for (int c = 0; c < C; c++) {
+        float *d = dst->data + c * plane + di;
+        *d = to_variant ? a[c] : first ? a[c] * wgt : *d + a[c] * wgt;
+      }
+    }
+}
+
+/* Block b for every variant, their outputs averaged into n->tmp[b] (canonical). Like rife-ncnn-vulkan's TTA, which
+ * averages the flow and mask after every block: their sum over the blocks is linear, and the upsampling of a block's
+ * output commutes with the flips and transposes, so averaging each block's output instead is the same. */
+static void tta_block(Rife *n, int b, float timestep, double *t) {
+  int nv = n->nspatial * n->ntemporal;
+  for (int k = 0; k < nv; k++) {
+    int tv = k % n->nspatial | (k / n->nspatial ? VSWAP : 0), tr = tv & 4;
+    float ts = tv & VSWAP ? 1.0f - timestep : timestep;
+    Tensor *vt[5] = { &n->vimg0, &n->vimg1, &n->vtmap, &n->vflow, &n->vmask };
+    for (int i = 0; i < 5; i++) vt[i]->w = tr ? n->h : n->w, vt[i]->h = tr ? n->w : n->h;
+    /* the frames, the timestep, and the flow and mask so far, in the variant's orientation */
+    tta_map(tv & VSWAP ? &n->img1 : &n->img0, &n->vimg0, tv, 0, -1, 1, 1, 0);
+    tta_map(tv & VSWAP ? &n->img0 : &n->img1, &n->vimg1, tv, 0, -1, 1, 1, 0);
+    if (ts != n->vtimestep) {
+      for (int i = 0; i < n->w * n->h; i++) n->vtmap.data[i] = ts;
+      n->vtimestep = ts;
+    }
+    if (b > 0) {
+      tta_map(&n->flow[b - 1], &n->vflow, tv, 1, -1, 1, 1, 0);
+      tta_map(&n->mask[b - 1], &n->vmask, tv, 0, 0, 1, 1, 0);
+    }
+    BlockIn in = { &n->vimg0, &n->vimg1, &n->vtmap, &n->vflow, &n->vmask };
+    Tensor *out = tr ? &n->voutT[b] : &n->vout[b];
+    block_forward(n, b, &in, tr ? &n->xT[b] : &n->x[b], tr ? n->blkT[b] : n->blk[b], out, t);
+    tta_map(out, &n->tmp[b], tv, 1, 4, 0, 1.0f / nv, k == 0);
+    *t = lap(n, P_TTA, *t);
+  }
 }
 
 /*
@@ -1392,38 +1531,16 @@ static void net_forward(Rife *n, float timestep) {
     for (int i = 0; i < n->w * n->h; i++) n->tmap.data[i] = timestep;
     n->timestep = timestep;
   }
+  int tta = n->nspatial * n->ntemporal > 1;
   double t = now_ms();
   for (int b = 0; b < NBLK; b++) {
     int s = BLK_SCALE[b] * n->down;
-    Tensor *x = &n->x[b];
-
-    /* ---- assemble the block input ---- */
-    if (b == 0) {
-      Tensor a = tensor_view(x, 0, 3), c = tensor_view(x, 3, 3), tt = tensor_view(x, 6, 1);
-      interp_forward(&n->img0, &a, 1.0f / s);
-      interp_forward(&n->img1, &c, 1.0f / s);
-      interp_forward(&n->tmap, &tt, 1.0f / s);
-    } else if (s > 1) {
-      Tensor f0 = tensor_view(&n->flow[b - 1], 0, 2), f1 = tensor_view(&n->flow[b - 1], 2, 2);
-      WarpSrc src[4] = { { &n->img0, &f0 }, { &n->img1, &f1 }, { &n->tmap, NULL }, { &n->mask[b - 1], NULL } };
-      Tensor warped = tensor_view(x, 0, 8), flow = tensor_view(x, 8, 4);
-      warpdown_forward(src, 4, 1.0f / s, &warped);
-      interp_forward(&n->flow[b - 1], &flow, 1.0f / s);
-      scale_forward(&flow, &flow, 1.0f / s);
-    } else {   /* full scale: nothing to downscale, so warp straight into the input */
-      Tensor f0 = tensor_view(&n->flow[b - 1], 0, 2), f1 = tensor_view(&n->flow[b - 1], 2, 2);
-      Tensor w0 = tensor_view(x, 0, 3), w1 = tensor_view(x, 3, 3);
-      Tensor tt = tensor_view(x, 6, 1), mk = tensor_view(x, 7, 1), fl = tensor_view(x, 8, 4);
-      warp_forward(&n->img0, &f0, &w0);
-      warp_forward(&n->img1, &f1, &w1);
-      copy_into_padded(&n->tmap, &tt);
-      copy_into_padded(&n->mask[b - 1], &mk);
-      copy_into_padded(&n->flow[b - 1], &fl);
+    if (tta) {
+      tta_block(n, b, timestep, &t);
+    } else {
+      BlockIn in = { &n->img0, &n->img1, &n->tmap, b ? &n->flow[b - 1] : NULL, b ? &n->mask[b - 1] : NULL };
+      block_forward(n, b, &in, &n->x[b], n->blk[b], &n->tmp[b], &t);
     }
-    t = lap(n, P_PREP, t);
-
-    ifblock_forward(n->blk[b], x, &n->tmp[b]);
-    t = lap(n, P_IFBLOCK, t);
 
     /* ---- accumulate the block's residual flow and mask ---- */
     Tensor res_flow = tensor_view(&n->tmp[b], 0, 4), res_mask = tensor_view(&n->tmp[b], 4, 1);
@@ -1455,7 +1572,7 @@ static const char *cpu_init(int gpu_id) {
   return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") ? NULL : "the CPU backend needs AVX2 and FMA";
 }
 
-static Rife *cpu_create(int ih, int iw, const char *model_dir, int uhd) {
+static Rife *cpu_create(int ih, int iw, const char *model_dir, int uhd, int tta) {
   Rife *n = (Rife *)xzalloc(sizeof(Rife));
   int down = uhd ? 2 : 1, pad = 32 * down;   /* block 0 runs at 1/(8 * down), then two stride-2 convs */
   int w = (iw + pad - 1) / pad * pad, h = (ih + pad - 1) / pad * pad;
@@ -1486,10 +1603,37 @@ static Rife *cpu_create(int ih, int iw, const char *model_dir, int uhd) {
   }
   n->mask[0] = tensor_view(&n->up[0], 4, 1);
   n->out = tensor_make(w, h, 3);
+
+  n->nspatial = tta & RIFE_TTA_SPATIAL ? 8 : 1;
+  n->ntemporal = tta & RIFE_TTA_TEMPORAL ? 2 : 1;
+  if (n->nspatial * n->ntemporal > 1) {
+    n->vtimestep = -1.0f;
+    n->vimg0 = tensor_make(w, h, 3); n->vimg1 = tensor_make(w, h, 3); n->vtmap = tensor_make(w, h, 1);
+    n->vflow = tensor_make(w, h, 4); n->vmask = tensor_make(w, h, 1);
+    int own = n->nspatial > 1 && w != h;   /* transposed variants need their own block buffers */
+    for (int b = 0; b < NBLK; b++) {
+      int s = BLK_SCALE[b] * down;
+      n->vout[b] = tensor_make(w / s, h / s, 6);
+      if (own) {
+        n->xT[b] = tensor_make_padded(h / s, w / s, BLK_CIN[b]);
+        n->voutT[b] = tensor_make(h / s, w / s, 6);
+        n->blkT[b] = ifblock_copy(n->blk[b], h / s, w / s);
+      } else {
+        n->xT[b] = n->x[b]; n->xT[b].is_alias = 1;
+        n->voutT[b] = n->vout[b]; n->voutT[b].is_alias = 1;
+        n->blkT[b] = n->blk[b];
+      }
+    }
+  }
   return n;
 }
 
 static void ifblock_free(IFBlock *B) {
+  if (B->shared) {
+    free64(B->a.data); free64(B->x.data); free64(B->y.data); free64(B->gV); free64(B->gM);
+    free(B);
+    return;
+  }
   free64(B->w0a); free64(B->b0a); free64(B->w0b); free64(B->b0b);
   for (int i = 0; i < 8; i++) { free64(B->res_w[i]); free64(B->res_b[i]); free64(B->U[i]); }
   free64(B->dw); free64(B->db);
@@ -1499,6 +1643,13 @@ static void ifblock_free(IFBlock *B) {
 }
 
 static void cpu_destroy(Rife *n) {
+  if (n->nspatial * n->ntemporal > 1) {
+    tensor_free(&n->vimg0); tensor_free(&n->vimg1); tensor_free(&n->vtmap); tensor_free(&n->vflow); tensor_free(&n->vmask);
+    for (int b = 0; b < NBLK; b++) {
+      tensor_free(&n->vout[b]); tensor_free(&n->xT[b]); tensor_free(&n->voutT[b]);   /* aliases: no-ops */
+      if (n->blkT[b] != n->blk[b]) ifblock_free(n->blkT[b]);
+    }
+  }
   tensor_free(&n->img0); tensor_free(&n->img1); tensor_free(&n->tmap); tensor_free(&n->out);
   for (int b = 0; b < NBLK; b++) {
     tensor_free(&n->x[b]); tensor_free(&n->tmp[b]); tensor_free(&n->flow[b]);

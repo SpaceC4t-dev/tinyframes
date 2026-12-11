@@ -26,8 +26,10 @@ Usage: tinyrife -0 infile -1 infile1 -o outfile [options]...
 
   -h                   show this help
   -V                   show the version
-  -v                   verbose output
+  -v                   verbose output (a line per frame instead of the progress bar)
   -u                   UHD mode: flow at half resolution (faster for 4K, more robust to large motion)
+  -x                   spatial TTA mode: average over 8 flips/rotations (8x slower)
+  -z                   temporal TTA mode: average with the frames swapped (2x slower)
   -0 input0-path       input image0 path (jpg/png)
   -1 input1-path       input image1 path (jpg/png)
   -i input-path        input image directory (jpg/png)
@@ -41,7 +43,7 @@ Usage: tinyrife -0 infile -1 infile1 -o outfile [options]...
   -b runs              pair mode: also time this many interpolations
 ```
 
-Differences from rife-ncnn-vulkan: only the v4.6 model, no webp, no TTA modes (`-x`, `-z`), one device at a time. With `-g` unset the GPU is used, falling back to the CPU.
+Differences from rife-ncnn-vulkan: only the v4.6 model, no webp, one device at a time. With `-g` unset the GPU is used, falling back to the CPU.
 
 ## Implementation
 
@@ -110,6 +112,16 @@ estimate), so use it where normal mode is too slow or the motion is too large. T
 |---|---|---|---|---|
 | 1920x1080 | 208 ms | 58 ms | 305 ms | 142 ms |
 | 3840x2160 | 865 ms | 230 ms | 1181 ms | 562 ms |
+
+TTA (`-x`, `-z`) works as in rife-ncnn-vulkan: the network also runs on the frames flipped and transposed (8
+orientations, `-x`) and on the frames swapped at 1 - timestep (`-z`), and after every IFBlock the flow and mask are
+averaged over these variants, mapped back to the frames as given. Both together run 16 variants. Each variant's block
+output is mapped back and averaged into the single flow and mask, so TTA needs no buffers per variant (the CPU backend
+keeps one orientated copy of the frames and flow). This is the same as averaging the accumulated flow as
+rife-ncnn-vulkan does: the sum over the blocks is linear, and the upsampling of a block's output commutes with the
+flips and transposes. Both backends match `tests/rife/reference.py` with its `tta` argument, a direct port of
+rife-ncnn-vulkan's averaging, within 1 uint8 level (0 on the test frames). It costs 8x (`-x`), 2x (`-z`) or 16x
+(both) the time: GL at 256x256, 11.1 / 23.0 / 91.1 / 181.3 ms.
 
 CPU time per frame against the same graph in stock PyTorch (same weights; torch 2.15.0+cpu from pip, with oneDNN),
 mean ms, Ryzen 5 4650U (6C/12T, Zen 2):

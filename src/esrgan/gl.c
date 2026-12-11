@@ -13,7 +13,7 @@
 #include "shaders.h"
 
 #define MAX_LAYERS 400
-#define MAX_STEPS 2048
+#define MAX_STEPS 4096
 #define MAX_BUFS 16
 #define FLUSH_FLOPS 100e9   /* submit roughly every 0.1 s of GPU work on a 1 TFLOP/s iGPU */
 
@@ -32,6 +32,7 @@ typedef struct {
   int is_output, flush, kind;
   GLint loc_dst_off, loc_valid, loc_dst_w;   /* output steps' uniforms */
   GLint loc_row0;                            /* direct conv: first workgroup row of this band, -1 if unused */
+  GLint loc_tta;                             /* TTA output steps: the variant, -1 if unused */
   int row0;
   GLuint query;                              /* GL_TIME_ELAPSED, when profiling */
 } Step;
@@ -42,9 +43,15 @@ struct Esrgan {
   int nlayers;
   /* the network, built for one window size */
   int nh, nw;
-  GLuint img, unpack;
+  GLuint img, unpack[2];
   GLuint act[MAX_BUFS];
-  int nact;
+  int nact, reuse;  /* reuse: act_buffer() hands out the buffers made so far again, in order */
+  /* TTA (-x): 8 variants per window; the steps for window shape s (0: as is, 1: transposed, if not square) are
+   * from[s] .. to[s] - 1. The outputs are averaged into acc, which tta_store writes out. */
+  int tta, from[2], to[2];
+  char ttadefs[96];   /* defines of the TTA output steps */
+  int bh, bw;       /* size of the window being built: nh x nw, or transposed */
+  GLuint acc, store;
   Step steps[MAX_STEPS];
   int nsteps;
   double flops;
@@ -124,7 +131,7 @@ static Step *add_step(Esrgan *e, GLuint prog, int kind, int gx, int gy, int gz, 
   memset(s, 0, sizeof *s);
   s->prog = prog;
   s->kind = kind;
-  s->loc_row0 = -1;
+  s->loc_row0 = -1, s->loc_tta = -1;
   s->groups[0] = (GLuint)gx, s->groups[1] = (GLuint)gy, s->groups[2] = (GLuint)gz;
   e->flops += flops;
   if (e->flops >= FLUSH_FLOPS) s->flush = 1, e->flops = 0;
@@ -139,9 +146,9 @@ static void add_conv(Esrgan *e, const Layer *l, Conv c) {
   GLuint prog = gl_program(SRC_CONV,
       "#define IC4 %d\n#define ICO %d\n#define HI %d\n#define WI %d\n#define UP %d\n#define OCO %d\n#define ACT %d\n"
       "#define AS %.9e\n#define R1 %d\n#define R1O 0\n#define R1S %.9e\n#define R2 %d\n#define R2O 0\n#define OUT %d\n"
-      "#define PX %d\n#define OT %d\n#define LX %d\n#define LY %d\n",
+      "#define PX %d\n#define OT %d\n#define LX %d\n#define LY %d\n%s",
       c.ic4, c.ico, c.h, c.w, c.up2 ? 2 : 1, c.oco, act, c.as != 0 ? (double)c.as : 1.0, c.r1 != 0,
-      c.r1s != 0 ? (double)c.r1s : 1.0, c.r2 != 0, c.outmode, PX, ot, LX, LY);
+      c.r1s != 0 ? (double)c.r1s : 1.0, c.r2 != 0, c.outmode, PX, ot, LX, LY, c.outmode && e->tta ? e->ttadefs : "");
   /* A conv at 4x resolution over a large tile is too much work for one dispatch (the job timeout below), so it runs in
    * bands of workgroup rows of at most FLUSH_FLOPS each, with a flush between them. */
   int rows = cdiv(c.h, LY);
@@ -149,7 +156,7 @@ static void add_conv(Esrgan *e, const Layer *l, Conv c) {
   int nbands = imin(rows, imax(1, (int)ceil(flops / FLUSH_FLOPS))), band = cdiv(rows, nbands);
   for (int r0 = 0; r0 < rows; r0 += band) {
     int n = imin(band, rows - r0);
-    Step *s = add_step(e, prog, c.h > e->nh ? K_CONV_HR : K_CONV, cdiv(cdiv(c.w, PX), LX), n, c.oc4 / ot,
+    Step *s = add_step(e, prog, c.h > e->bh ? K_CONV_HR : K_CONV, cdiv(cdiv(c.w, PX), LX), n, c.oc4 / ot,
                        flops * n / rows);
     s->buf[0] = c.in, s->buf[1] = l->wt, s->buf[2] = l->bias, s->buf[3] = c.out;
     s->buf[4] = c.r1, s->buf[5] = c.r2, s->buf[6] = l->slope;
@@ -161,6 +168,7 @@ static void add_conv(Esrgan *e, const Layer *l, Conv c) {
       s->loc_dst_off = glGetUniformLocation(prog, "dst_off");
       s->loc_valid = glGetUniformLocation(prog, "valid");
       s->loc_dst_w = glGetUniformLocation(prog, "dst_w");
+      s->loc_tta = glGetUniformLocation(prog, "tta");
     }
   }
 }
@@ -201,12 +209,13 @@ static void add_wino_conv(Esrgan *e, const Layer *l, GLuint vbuf, GLuint mbuf, i
 }
 
 static GLuint act_buffer(Esrgan *e, size_t bytes) {
+  if (e->reuse) return e->act[e->reuse++ - 1];   /* the transposed shape: same buffers, same order */
   if (e->nact >= MAX_BUFS) die("too many buffers");
   return e->act[e->nact++] = gl_buffer(bytes, NULL);
 }
 
 static void build_rrdb(Esrgan *e) {
-  int h = e->nh, w = e->nw;
+  int h = e->bh, w = e->bw;
   size_t n = (size_t)h * w * 16;   /* one vec4 plane */
   size_t ntiles = (size_t)cdiv(w, 4) * cdiv(h, 4);
   GLuint F = act_buffer(e, 16 * n), T = act_buffer(e, 16 * n), x, y, z;
@@ -249,7 +258,7 @@ static void build_rrdb(Esrgan *e) {
 }
 
 static void build_srvgg(Esrgan *e) {
-  int h = e->nh, w = e->nw;
+  int h = e->bh, w = e->bw;
   size_t n = (size_t)h * w * 16;
   GLuint A = act_buffer(e, 16 * n), B = act_buffer(e, 16 * n), cur = e->img;
   int ic4 = 1;
@@ -268,6 +277,7 @@ static void free_net(Esrgan *e) {
     if (e->steps[i].query) glDeleteQueries(1, &e->steps[i].query);
   glDeleteBuffers(e->nact, e->act);
   glDeleteBuffers(1, &e->img);
+  if (e->acc) glDeleteBuffers(1, &e->acc), e->acc = 0;
   gl_programs_clear();
   e->nact = e->nsteps = 0;
   e->nh = e->nw = 0;
@@ -278,16 +288,33 @@ static void build_net(Esrgan *e, int h, int w) {
   free_net(e);
   e->nh = h, e->nw = w;
   e->img = gl_buffer((size_t)h * w * 16, NULL);
-  e->unpack = gl_program(SRC_UNPACK, "#define W %d\n#define H %d\n", w, h);
-  if (e->m.blocks) build_rrdb(e);
-  else build_srvgg(e);
+  int shapes = e->tta && h != w ? 2 : 1;
+  if (e->tta) {
+    e->acc = gl_buffer((size_t)SCALE * SCALE * h * w * 16, NULL);
+    snprintf(e->ttadefs, sizeof e->ttadefs, "#define TTA 1\n#define CWO %d\n#define CHO %d\n", SCALE * w, SCALE * h);
+    e->store = gl_program(SRC_TTA_STORE, "#define CWO %d\n", SCALE * w);
+  }
+  for (int sh = 0; sh < shapes; sh++) {
+    e->bh = sh ? w : h, e->bw = sh ? h : w;
+    e->from[sh] = e->nsteps;
+    e->unpack[sh] = e->tta ? gl_program(SRC_UNPACK, "#define W %d\n#define H %d\n#define TTA 1\n#define CW %d\n#define CH %d\n",
+                                        e->bw, e->bh, w, h)
+                           : gl_program(SRC_UNPACK, "#define W %d\n#define H %d\n", w, h);
+    e->reuse = sh;   /* 1: hand out act[0], act[1], ... again */
+    if (e->m.blocks) build_rrdb(e);
+    else build_srvgg(e);
+    e->reuse = 0;
+    e->to[sh] = e->nsteps;
+  }
+  if (shapes == 1) e->from[1] = e->from[0], e->to[1] = e->to[0], e->unpack[1] = e->unpack[0];
 }
 
 /* ------------------------------------------------------------------ API */
 
-static Esrgan *create(const char *model_dir, const char *name, int tile) {
+static Esrgan *create(const char *model_dir, const char *name, int tile, int tta) {
   Esrgan *e = xmalloc_c(sizeof *e);
   memset(e, 0, sizeof *e);
+  e->tta = tta;
   model_load(&e->m, model_dir, name, tile);
   for (int i = 0; i < e->m.n; i++) {
     int wino = e->m.blocks && i >= 1 && i <= 15 * e->m.blocks + 1;
@@ -307,15 +334,8 @@ static const char *device(const Esrgan *e) {
   return (const char *)glGetString(GL_RENDERER);
 }
 
-static void run_tile(Esrgan *e, int wx, int wy, const int valid[4]) {
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, e->raw_in);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, e->img);
-  glUseProgram(e->unpack);
-  glUniform2i(glGetUniformLocation(e->unpack, "off"), wx, wy);
-  glUniform1i(glGetUniformLocation(e->unpack, "iw"), e->w);
-  glDispatchCompute(cdiv(e->nw, 8), cdiv(e->nh, 8), 1);
-  glMemoryBarrier(GL_ALL_BARRIER_BITS);
-  for (int i = 0; i < e->nsteps; i++) {
+static void run_steps(Esrgan *e, int from, int to, int wx, int wy, const int valid[4], int tta) {
+  for (int i = from; i < to; i++) {
     Step *s = &e->steps[i];
     if (e->profiling) {
       if (!s->query) glGenQueries(1, &s->query);
@@ -326,10 +346,11 @@ static void run_tile(Esrgan *e, int wx, int wy, const int valid[4]) {
     glUseProgram(s->prog);
     if (s->loc_row0 >= 0) glUniform1i(s->loc_row0, s->row0);
     if (s->is_output) {
-      glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, e->out);
+      glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, e->tta ? e->acc : e->out);
       glUniform2i(s->loc_dst_off, SCALE * wx, SCALE * wy);
       glUniform4i(s->loc_valid, valid[0], valid[1], valid[2], valid[3]);
       glUniform1i(s->loc_dst_w, SCALE * e->w);
+      if (s->loc_tta >= 0) glUniform1i(s->loc_tta, tta);
     }
     glDispatchCompute(s->groups[0], s->groups[1], s->groups[2]);
     glMemoryBarrier(GL_ALL_BARRIER_BITS);
@@ -340,12 +361,37 @@ static void run_tile(Esrgan *e, int wx, int wy, const int valid[4]) {
   }
   glFinish();
   if (e->profiling)
-    for (int i = 0; i < e->nsteps; i++) {
+    for (int i = from; i < to; i++) {
       GLuint64 ns;
       glGetQueryObjectui64v(e->steps[i].query, GL_QUERY_RESULT, &ns);
       e->kind_ms[e->steps[i].kind] += (double)ns / 1e6;
       if ((double)ns / 1e6 > e->max_ms) e->max_ms = (double)ns / 1e6;
     }
+}
+
+static void run_tile(Esrgan *e, int wx, int wy, const int valid[4]) {
+  for (int v = 0; v < (e->tta ? 8 : 1); v++) {   /* TTA: v = the variant's tta bits 0-2 */
+    int sh = v & 4 ? 1 : 0, tta = v | (v == 0) << 4;
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, e->raw_in);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, e->img);
+    glUseProgram(e->unpack[sh]);
+    glUniform2i(glGetUniformLocation(e->unpack[sh], "off"), wx, wy);
+    glUniform1i(glGetUniformLocation(e->unpack[sh], "iw"), e->w);
+    if (e->tta) glUniform1i(glGetUniformLocation(e->unpack[sh], "tta"), tta);
+    glDispatchCompute(cdiv(sh ? e->nh : e->nw, 8), cdiv(sh ? e->nw : e->nh, 8), 1);
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    run_steps(e, e->from[sh], e->to[sh], wx, wy, valid, tta);
+  }
+  if (e->tta) {
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, e->acc);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, e->out);
+    glUseProgram(e->store);
+    glUniform2i(glGetUniformLocation(e->store, "dst_off"), SCALE * wx, SCALE * wy);
+    glUniform4i(glGetUniformLocation(e->store, "valid"), valid[0], valid[1], valid[2], valid[3]);
+    glUniform1i(glGetUniformLocation(e->store, "dst_w"), SCALE * e->w);
+    glDispatchCompute(cdiv(SCALE * e->nw, 8), cdiv(SCALE * e->nh, 8), 1);
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+  }
 }
 
 static void upscale(Esrgan *e, const uint8_t *rgb, int w, int h, uint8_t *out) {

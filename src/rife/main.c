@@ -9,8 +9,10 @@ static const char USAGE[] =
     "       tinyrife -i indir -o outdir [options]...\n\n"
     "  -h                   show this help\n"
     "  -V                   show the version\n"
-    "  -v                   verbose output\n"
+    "  -v                   verbose output (a line per frame instead of the progress bar)\n"
     "  -u                   UHD mode: flow at half resolution (faster for 4K, more robust to large motion)\n"
+    "  -x                   spatial TTA mode: average over 8 flips/rotations (8x slower)\n"
+    "  -z                   temporal TTA mode: average with the frames swapped (2x slower)\n"
     "  -0 input0-path       input image0 path (jpg/png)\n"
     "  -1 input1-path       input image1 path (jpg/png)\n"
     "  -i input-path        input image directory (jpg/png)\n"
@@ -25,7 +27,7 @@ static const char USAGE[] =
 
 typedef struct {
   const char *in0, *in1, *indir, *out, *model, *format;
-  int numframe, gpu, auto_gpu, save_threads, verbose, bench, uhd;
+  int numframe, gpu, auto_gpu, save_threads, verbose, bench, uhd, tta;
   float timestep;
 } Options;
 
@@ -75,7 +77,7 @@ static void run_pair(const Options *o) {
   if (!path_ext(o->out)) die("output must end in .png or .jpg: %s", o->out);
 
   const RifeBackend *be = open_backend(o);
-  Rife *r = be->create(h, w, o->model, o->uhd);
+  Rife *r = be->create(h, w, o->model, o->uhd, o->tta);
   if (o->verbose) fprintf(stderr, "tinyrife %s, backend: %s\n", TF_VERSION, be->name(r));
   uint8_t *out = xmalloc_c((size_t)h * w * 3);
   be->push(r, a);
@@ -140,7 +142,7 @@ static void run_dir(const Options *o) {
   if (same_file(o->indir, o->out)) die("input and output directory are the same: outputs would overwrite inputs");
 
   const RifeBackend *be = open_backend(o);
-  Rife *r = be->create(l.h, l.w, o->model, o->uhd);
+  Rife *r = be->create(l.h, l.w, o->model, o->uhd, o->tta);
   if (o->verbose) fprintf(stderr, "tinyrife %s, backend: %s\n", TF_VERSION, be->name(r));
   size_t nbytes = (size_t)l.h * l.w * 3;
 
@@ -153,6 +155,8 @@ static void run_dir(const Options *o) {
   uint8_t *pair[2] = {NULL, NULL};   /* pixels of the last two pushed frames */
   int pushed = 0;
   double scale = (double)n / total, t0 = now_s();
+  Progress bar;
+  progress_start(&bar, total, "frame", !o->verbose);   /* -v prints a line per frame instead */
   for (int i = 0; i < total; i++) {
     /* output i sits at input position i * n / total (as in rife-ncnn-vulkan) */
     double pos = i * scale;
@@ -184,12 +188,14 @@ static void run_dir(const Options *o) {
       saver_write(&s, dst, mid, l.w, l.h);
     }
     if (o->verbose) fprintf(stderr, "%d/%d done\n", i + 1, total);
+    progress_update(&bar, i + 1);
   }
   /* drain frames a small -n never reached, so the loader can finish and bad files are still reported */
   for (uint8_t *rgb; (rgb = q_pop(&l.q)) != NULL;) free(rgb);
   pthread_join(loader, NULL);
   if (l.error) die("%s", l.error);
   saver_finish(&s);
+  progress_end(&bar);
   if (o->verbose) fprintf(stderr, "%d -> %d frames (%dx%d) in %.1fs\n", n, total, l.w, l.h, now_s() - t0);
 
   q_destroy(&l.q);
@@ -209,6 +215,8 @@ int main(int argc, char **argv) {
     if (!strcmp(a, "-V")) { printf("tinyrife %s\n", TF_VERSION); return 0; }
     if (!strcmp(a, "-v")) { o.verbose = 1; continue; }
     if (!strcmp(a, "-u")) { o.uhd = 1; continue; }
+    if (!strcmp(a, "-x")) { o.tta |= RIFE_TTA_SPATIAL; continue; }
+    if (!strcmp(a, "-z")) { o.tta |= RIFE_TTA_TEMPORAL; continue; }
     if (a[0] != '-' || !a[1] || a[2] || !strchr("01ionsmgjfb", a[1]) || i + 1 >= argc) die("bad argument: %s\n\n%s", a, USAGE);
     const char *v = argv[++i];
     int ok = 1;

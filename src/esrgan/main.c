@@ -11,11 +11,13 @@ static const char USAGE[] =
     "       tinyesrgan -i indir -o outdir [options]...\n\n"
     "  -h                   show this help\n"
     "  -V                   show the version\n"
-    "  -v                   verbose output (with the GPU: also GPU time per kind of shader)\n"
+    "  -v                   verbose output: a line per image instead of the progress bar, and with the GPU,\n"
+    "                       GPU time per kind of shader\n"
     "  -i input-path        input image path (jpg/png) or directory\n"
     "  -o output-path       output image path (jpg/png) or directory\n"
     "  -s scale             upscale ratio (2, 3, 4. default=4)\n"
     "  -t tile-size         tile size (>=32/0=auto, default=0)\n"
+    "  -x                   TTA mode: average over 8 flips/rotations (8x slower)\n"
     "  -m model-path        folder with the models (default=models next to the program)\n"
     "  -n model-name        realesr-animevideov3 (default) | realesrgan-x4plus | realesrgan-x4plus-anime |\n"
     "                       realesrnet-x4plus (not downloaded by fetch_models.sh)\n"
@@ -25,7 +27,7 @@ static const char USAGE[] =
 
 typedef struct {
   const char *in, *out, *model_dir, *model, *format;
-  int scale, tile, gpu, auto_gpu, save_threads, verbose;
+  int scale, tile, gpu, auto_gpu, save_threads, verbose, tta;
 } Options;
 
 typedef struct {
@@ -155,6 +157,7 @@ int main(int argc, char **argv) {
     if (!strcmp(a, "-h")) { fputs(USAGE, stdout); return 0; }
     if (!strcmp(a, "-V")) { printf("tinyesrgan %s\n", TF_VERSION); return 0; }
     if (!strcmp(a, "-v")) { o.verbose = 1; continue; }
+    if (!strcmp(a, "-x")) { o.tta = 1; continue; }
     if (a[0] != '-' || !a[1] || a[2] || !strchr("iostmngjf", a[1]) || i + 1 >= argc) die("bad argument: %s\n\n%s", a, USAGE);
     const char *v = argv[++i];
     int ok = 1;
@@ -177,7 +180,7 @@ int main(int argc, char **argv) {
   l.images = plan(&o, &l.n);
   const EsrganBackend *be = open_backend(&o);
   char *default_models = exe_relative("models");
-  Esrgan *e = be->create(o.model_dir ? o.model_dir : default_models, o.model, o.tile);
+  Esrgan *e = be->create(o.model_dir ? o.model_dir : default_models, o.model, o.tile, o.tta);
   if (o.verbose) fprintf(stderr, "tinyesrgan %s, device: %s\n", TF_VERSION, be->device(e));
   if (o.verbose && be->profile) be->profile(e);
 
@@ -188,11 +191,15 @@ int main(int argc, char **argv) {
   saver_start(&s, o.save_threads);
 
   int failed = 0, done = 0;
+  Progress bar;
+  progress_start(&bar, l.n, "img", !o.verbose);   /* -v prints a line per image instead */
   for (Image *im; (im = q_pop(&l.q)) != NULL;) {
     done++;
     if (!im->rgb) {   /* report it and carry on with the rest */
+      progress_clear(&bar);
       fprintf(stderr, "cannot read %s: %s\n", im->src, im->why);
       failed++;
+      progress_update(&bar, done);
       continue;
     }
     if (saver_error()) die("%s", saver_error());
@@ -215,9 +222,11 @@ int main(int argc, char **argv) {
     free(im->alpha);
     if (o.verbose)
       fprintf(stderr, "%d/%d %s -> %s (%dx%d, %.2fs)\n", done, l.n, im->src, im->dst, W, H, now_s() - t0);
+    progress_update(&bar, done);
   }
   pthread_join(loader, NULL);
   saver_finish(&s);
+  progress_end(&bar);
 
   q_destroy(&l.q);
   if (o.verbose && be->print_profile) be->print_profile(e);

@@ -51,9 +51,14 @@ void utf8_args(int *argc, char ***argv);
 #define TF_VERSION "dev"   /* the Makefile passes git describe */
 #endif
 
+/* A progress bar is on the current stderr line (see progress_update()). Weak, so that programs built without common.c
+ * still have it. */
+__attribute__((weak)) int progress_shown;
+
 /* Print a message to stderr and exit(1). */
 __attribute__((noreturn)) PRINTF_LIKE(1, 2) static inline void die(const char *fmt, ...) {
   va_list ap;
+  if (progress_shown) fputc('\n', stderr);
   va_start(ap, fmt);
   vfprintf(stderr, fmt, ap);
   va_end(ap);
@@ -148,6 +153,19 @@ void saver_write(Saver *s, char *dst, uint8_t *rgb, int w, int h);
 void saver_write_rgba(Saver *s, char *dst, uint8_t *rgba, int w, int h);
 void saver_finish(Saver *s);   /* waits for all files; dies if any failed */
 const char *saver_error(void); /* first failure so far, or NULL */
+
+/* ---- progress bar on stderr, tqdm style:  45%|███████▏        | 45/100 [00:12<00:15, 3.71frame/s] ---- */
+typedef struct {
+  int total, on, len;   /* len: characters of the last bar drawn */
+  const char *unit;
+  double t0, last;
+} Progress;
+
+/* The bar shows only when `on` and stderr is a terminal. */
+void progress_start(Progress *p, int total, const char *unit, int on);
+void progress_update(Progress *p, int done);   /* redraws at most 10 times a second, and always at the end */
+void progress_clear(Progress *p);              /* blank the bar's line, to print a message; the next update redraws */
+void progress_end(Progress *p);                /* final bar, then a newline */
 
 /* Parse "-j load:proc:save" (nihui syntax) or a single number; returns the save thread count, -1 if malformed. */
 int parse_jobs(const char *s);

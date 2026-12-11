@@ -1,0 +1,11 @@
+// TTA: the averaged tile output (vec4 per pixel, CWO x CHO) -> RGBA8 in the full-size image at `dst_off`, clipped to the
+// tile's valid region `valid` (x0, y0, x1, y1).
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(std430, binding = 0) readonly buffer Acc { vec4 acc[]; };
+layout(std430, binding = 3) writeonly buffer Out { uint outp[]; };
+uniform ivec2 dst_off; uniform ivec4 valid; uniform int dst_w;
+void main() {
+  int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
+  if (x < valid.x || x >= valid.z || y < valid.y || y >= valid.w) return;
+  outp[(dst_off.y + y) * dst_w + dst_off.x + x] = packUnorm4x8(vec4(acc[y * CWO + x].rgb, 1.0));
+}

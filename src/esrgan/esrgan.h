@@ -10,9 +10,10 @@ typedef struct Esrgan Esrgan;
 typedef struct {
   /* Check that the backend can run (gpu_id -1: automatic). NULL on success, else why not. */
   const char *(*init)(int gpu_id);
-  /* Load model `name` (ncnn weights) from model_dir. tile: core tile size in input pixels, 0 = automatic. Exits with a
-   * message if it cannot be set up. */
-  Esrgan *(*create)(const char *model_dir, const char *name, int tile);
+  /* Load model `name` (ncnn weights) from model_dir. tile: core tile size in input pixels, 0 = automatic. tta: as
+   * realesrgan-ncnn-vulkan's -x, run every tile also flipped and transposed (8 orientations) and average the outputs
+   * (8x the work). Exits with a message if it cannot be set up. */
+  Esrgan *(*create)(const char *model_dir, const char *name, int tile, int tta);
   void (*destroy)(Esrgan *e);
   const char *(*device)(const Esrgan *e);   /* what is running it, for logs */
   /* Upscale a w x h image 4x into out (16 * w * h * 3 bytes). */

@@ -61,6 +61,7 @@ typedef struct {
   GLuint buf[4]; /* SSBO bound at binding 0..3 (0 = leave as is) */
   GLuint groups[3];
   GLint timestep_loc; /* -1 if the shader has no timestep uniform */
+  GLint tta_loc;      /* -1 if the shader has no tta uniform */
   int block;          /* IFBlock index and stage name, for the profile */
   const char *name;
   GLuint query;       /* timer query, created by the first rife_time_ms() */
@@ -68,7 +69,7 @@ typedef struct {
   double ms;          /* GPU time summed over the rife_time_ms() calls */
 } Step;
 
-#define MAX_STEPS 256
+#define MAX_STEPS 512
 #define FLUSH_FLOPS 100e9   /* submit roughly every 0.1 s of GPU work on a 1 TFLOP/s iGPU */
 
 struct Rife {
@@ -82,6 +83,12 @@ struct Rife {
   int block;  /* IFBlock being built (-1: none), stamped on each added step */
   int timed;  /* number of rife_time_ms() calls */
   double flops;  /* work queued since the last flush, while building */
+  /* TTA: nspatial (1 or 8) orientations x ntemporal (1 or 2) frame orders. The steps of block b for a variant of shape
+   * s (0: as is, 1: transposed) are from[s][b] .. to[s][b] - 1; the final step is the last one. */
+  int nspatial, ntemporal, from[2][N_BLOCKS], to[2][N_BLOCKS];
+  /* while building: the model, and its weights on the GPU, made once for both shapes */
+  const Layer *L;
+  GLuint wbuf[N_LAYERS], bbuf[N_LAYERS];
 };
 
 static Step *add_step(Rife *r, const char *name, GLuint prog, unsigned gx, unsigned gy, unsigned gz, double flops) {
@@ -91,6 +98,7 @@ static Step *add_step(Rife *r, const char *name, GLuint prog, unsigned gx, unsig
   s->prog = prog, s->groups[0] = gx, s->groups[1] = gy, s->groups[2] = gz;
   s->block = r->block, s->name = name;
   s->timestep_loc = glGetUniformLocation(prog, "timestep");
+  s->tta_loc = glGetUniformLocation(prog, "tta");
   r->flops += flops;
   if (r->flops >= FLUSH_FLOPS) s->flush = 1, r->flops = 0;
   return s;
@@ -136,9 +144,13 @@ static void add_conv(Rife *r, const char *name, GLuint in, const Layer *l, GLuin
   int LX = 16, LY = 4;
   if (cdiv(wo, 8) * 8 * cdiv(ho, 8) * 8 < cdiv(wo, 16) * 16 * cdiv(ho, 4) * 4) LX = 8, LY = 8;
   while (oc4 % ot) ot /= 2;
-  float *wt = pack_conv(l, ic4 * 4);
-  GLuint wbuf = gl_buffer((size_t)oc4 * ic4 * 9 * 64, wt), bbuf = gl_buffer(l->outc * 4, l->b);
-  free(wt);
+  int li = (int)(l - r->L);
+  if (!r->wbuf[li]) {
+    float *wt = pack_conv(l, ic4 * 4);
+    r->wbuf[li] = gl_buffer((size_t)oc4 * ic4 * 9 * 64, wt), r->bbuf[li] = gl_buffer(l->outc * 4, l->b);
+    free(wt);
+  }
+  GLuint wbuf = r->wbuf[li], bbuf = r->bbuf[li];
   GLuint prog = gl_program(SRC_CONV, "#define IC4 %d\n#define S %d\n#define RESID %d\n#define HI %d\n#define WI %d\n"
                            "#define HO %d\n#define WO %d\n#define PX %d\n#define OT %d\n#define LX %d\n#define LY %d\n",
                            ic4, stride, resid, hi, wi, ho, wo, PX, ot, LX, LY);
@@ -152,17 +164,20 @@ static void add_conv(Rife *r, const char *name, GLuint in, const Layer *l, GLuin
 enum { WINO_LX = 64, WINO_OT = 16 };
 
 static void add_wino_res(Rife *r, GLuint in, const Layer *l, GLuint out, int c4, int h, int w, GLuint V, GLuint M) {
-  int ntx = cdiv(w, 4), ntiles = ntx * cdiv(h, 4);
-  GLuint wbuf = gl_buffer((size_t)36 * c4 * c4 * 64, NULL);
-  GLuint raw = gl_buffer((size_t)l->outc * l->inc * 9 * sizeof(float), l->w);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, raw);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, wbuf);
-  glUseProgram(gl_program(SRC_WINO_WEIGHTS, "#define OC %d\n#define IC %d\n#define OC4 %d\n#define IC4 %d\n",
-                          l->outc, l->inc, c4, c4));
-  glDispatchCompute(cdiv(c4 * c4 * 16, 64), 1, 1);
-  glMemoryBarrier(GL_ALL_BARRIER_BITS);
-  glDeleteBuffers(1, &raw);
-  GLuint bbuf = gl_buffer(l->outc * 4, l->b);
+  int ntx = cdiv(w, 4), ntiles = ntx * cdiv(h, 4), li = (int)(l - r->L);
+  if (!r->wbuf[li]) {
+    r->wbuf[li] = gl_buffer((size_t)36 * c4 * c4 * 64, NULL);
+    GLuint raw = gl_buffer((size_t)l->outc * l->inc * 9 * sizeof(float), l->w);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, raw);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, r->wbuf[li]);
+    glUseProgram(gl_program(SRC_WINO_WEIGHTS, "#define OC %d\n#define IC %d\n#define OC4 %d\n#define IC4 %d\n",
+                            l->outc, l->inc, c4, c4));
+    glDispatchCompute(cdiv(c4 * c4 * 16, 64), 1, 1);
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    glDeleteBuffers(1, &raw);
+    r->bbuf[li] = gl_buffer(l->outc * 4, l->b);
+  }
+  GLuint wbuf = r->wbuf[li], bbuf = r->bbuf[li];
 
   GLuint iprog = gl_program(SRC_WINO_IN, "#define HI %d\n#define WI %d\n#define ICO 0\n#define VO 0\n#define VS %d\n"
                             "#define NTX %d\n#define NTILES %d\n", h, w, c4, ntx, ntiles);
@@ -180,15 +195,74 @@ static void add_wino_res(Rife *r, GLuint in, const Layer *l, GLuint out, int c4,
   s->buf[0] = M, s->buf[1] = in, s->buf[2] = bbuf, s->buf[3] = out;
 }
 
-static Rife *create(int h, int w, const char *model_dir, int uhd) {
+/* Buffers an IFBlock works in, shared by both TTA shapes (a transposed variant needs the same sizes). */
+typedef struct {
+  GLuint xin, conv[2], pp1, V, M;
+} BlockBufs;
+
+/* The steps of IFBlock bi for a frame of H x W (transposed: the canonical frame is W x H), writing its output to the
+ * block's region of r->res, in the canonical orientation. */
+static void build_block(Rife *r, int bi, int H, int W, int down, int transposed, const char *blocks, BlockBufs *bb) {
+  const Layer *B = &r->L[bi * BLOCK_LAYERS];
+  int tta = r->nspatial * r->ntemporal > 1, CH = transposed ? W : H, CW = transposed ? H : W;
+  r->block = bi;
+  int s = SCALES[bi] * down, first = bi == 0, hs = H / s, ws = W / s, cin4 = first ? 2 : 3;
+  if (!bb->xin) bb->xin = gl_buffer((size_t)cin4 * hs * ws * 16, NULL);
+  char ttadefs[128] = "";
+  if (tta) snprintf(ttadefs, sizeof ttadefs, "#define TTA 1\n#define CW %d\n#define CH %d\n", CW, CH);
+  GLuint prep = gl_program(SRC_PREP, "#define W %d\n#define H %d\n#define S %d\n#define FIRST %d\n#define WO %d\n#define HO %d\n"
+                           "#define NB %d\n%s%s", W, H, s, first, ws, hs, bi, blocks, ttadefs);
+  add_step(r, "prep", prep, cdiv(ws, 8), cdiv(hs, 8), 1, 0.0)->buf[3] = bb->xin;
+
+  GLuint cur = bb->xin;
+  int ch = hs, cw = ws, c4 = cin4;
+  for (int li = 0; li < 2; li++) { /* conv0: two stride-2 convs */
+    int oc4 = B[li].outc / 4, oh = ch / 2, ow = cw / 2;
+    if (!bb->conv[li]) bb->conv[li] = gl_buffer((size_t)oc4 * oh * ow * 16, NULL);
+    add_conv(r, li ? "conv0b" : "conv0a", cur, &B[li], bb->conv[li], c4, 2, 0, ch, cw, oh, ow);
+    cur = bb->conv[li], ch = oh, cw = ow, c4 = oc4;
+  }
+  if (!bb->pp1) bb->pp1 = gl_buffer((size_t)c4 * ch * cw * 16, NULL);
+  GLuint pp[2] = {cur, bb->pp1};
+  /* Winograd pays off from 96 channels (blocks 0-2); at 64 (block 3) its transforms cost more than they save, and
+   * below 16 tiles (tiny frames) there is too little work to fill the GPU */
+  int wino = c4 >= 24 && cdiv(cw, 4) * cdiv(ch, 4) >= 16;
+  if (wino && !bb->V) {
+    size_t nt = (size_t)cdiv(cw, 4) * cdiv(ch, 4);
+    bb->V = gl_buffer(36 * c4 * nt * 16, NULL), bb->M = gl_buffer(36 * c4 * nt * 16, NULL);
+  }
+  for (int k = 0; k < 8; k++) /* residual convs ping-pong; 8 is even so the result lands back in pp[0] */
+    if (wino) add_wino_res(r, pp[k % 2], &B[2 + k], pp[(k + 1) % 2], c4, ch, cw, bb->V, bb->M);
+    else add_conv(r, "res x8", pp[k % 2], &B[2 + k], pp[(k + 1) % 2], c4, 1, 1, ch, cw, ch, cw);
+
+  /* deconv + PixelShuffle -> (flow4, mask) at block input resolution */
+  int dl = bi * BLOCK_LAYERS + 10, ro = 0;
+  for (int i = 0; i < bi; i++) ro += 2 * (H / (SCALES[i] * down)) * (W / (SCALES[i] * down));
+  if (!r->wbuf[dl]) {
+    float *dwt = pack_deconv(&B[10]);
+    r->wbuf[dl] = gl_buffer((size_t)16 * c4 * B[10].outc * 16, dwt), r->bbuf[dl] = gl_buffer(B[10].outc * 4, B[10].b);
+    free(dwt);
+  }
+  if (tta) snprintf(ttadefs, sizeof ttadefs, "#define TTA 1\n#define CWO %d\n#define CHO %d\n#define TTA_W %.9g\n",
+                    CW / s, CH / s, 1.0 / (r->nspatial * r->ntemporal));
+  GLuint dprog = gl_program(SRC_DECONV, "#define NO_FRAMES 1\n#define IC4 %d\n#define HI %d\n#define WI %d\n#define HO %d\n"
+                            "#define WO %d\n#define OO %d\n%s", c4, ch, cw, hs, ws, ro, ttadefs);
+  Step *ds = add_step(r, "deconv", dprog, cdiv(cw, 8), cdiv(ch, 8), 2,   /* z: output row parity */
+                      2.0 * 16 * 4 * c4 * 20 * ch * cw);
+  ds->buf[0] = pp[0], ds->buf[1] = r->wbuf[dl], ds->buf[2] = r->bbuf[dl], ds->buf[3] = r->res;
+}
+
+static Rife *create(int h, int w, const char *model_dir, int uhd, int tta) {
   Rife *r = calloc(1, sizeof *r);
   if (!r) die("out of memory");
   int down = uhd ? 2 : 1, pad = 32 * down;   /* block 0 runs at 1/(8 * down), then two stride-2 convs */
   r->h = h, r->w = w, r->H = cdiv(h, pad) * pad, r->W = cdiv(w, pad) * pad;
+  r->nspatial = tta & RIFE_TTA_SPATIAL ? 8 : 1, r->ntemporal = tta & RIFE_TTA_TEMPORAL ? 2 : 1;
   int H = r->H, W = r->W;
   Layer *L = calloc(N_LAYERS, sizeof(Layer));
   if (!L) die("out of memory");
   load_model(model_dir, L);
+  r->L = L;
 
   for (int i = 0; i < 3; i++) r->img[i] = gl_buffer((size_t)H * W * 4, NULL);
   r->out = gl_buffer((size_t)H * W * 4, NULL);
@@ -207,47 +281,16 @@ static Rife *create(int h, int w, const char *model_dir, int uhd) {
            "#define RO0 %d\n#define RO1 %d\n#define RO2 %d\n#define RO3 %d\n",
            SCALES[0] * down, SCALES[1] * down, SCALES[2] * down, SCALES[3] * down, ro[0], ro[1], ro[2], ro[3]);
 
+  /* the transposed TTA variants need their own steps unless the frame is square */
+  int shapes = r->nspatial > 1 && H != W ? 2 : 1;
   for (int bi = 0; bi < N_BLOCKS; bi++) {
-    const Layer *B = &L[bi * BLOCK_LAYERS];
-    r->block = bi;
-    int s = SCALES[bi] * down, first = bi == 0, hs = H / s, ws = W / s, cin4 = first ? 2 : 3;
-    GLuint xin = gl_buffer((size_t)cin4 * hs * ws * 16, NULL);
-    GLuint prep = gl_program(SRC_PREP, "#define W %d\n#define H %d\n#define S %d\n#define FIRST %d\n#define WO %d\n#define HO %d\n"
-                             "#define NB %d\n%s", W, H, s, first, ws, hs, bi, blocks);
-    add_step(r, "prep", prep, cdiv(ws, 8), cdiv(hs, 8), 1, 0.0)->buf[3] = xin;
-
-    GLuint cur = xin;
-    int ch = hs, cw = ws, c4 = cin4;
-    for (int li = 0; li < 2; li++) { /* conv0: two stride-2 convs */
-      int oc4 = B[li].outc / 4, oh = ch / 2, ow = cw / 2;
-      GLuint o = gl_buffer((size_t)oc4 * oh * ow * 16, NULL);
-      add_conv(r, li ? "conv0b" : "conv0a", cur, &B[li], o, c4, 2, 0, ch, cw, oh, ow);
-      cur = o, ch = oh, cw = ow, c4 = oc4;
+    BlockBufs bb = {0};
+    for (int sh = 0; sh < shapes; sh++) {
+      r->from[sh][bi] = r->nsteps;
+      build_block(r, bi, sh ? W : H, sh ? H : W, down, sh, blocks, &bb);
+      r->to[sh][bi] = r->nsteps;
     }
-    GLuint pp[2] = {cur, gl_buffer((size_t)c4 * ch * cw * 16, NULL)};
-    /* Winograd pays off from 96 channels (blocks 0-2); at 64 (block 3) its transforms cost more than they save, and
-     * below 16 tiles (tiny frames) there is too little work to fill the GPU */
-    int wino = c4 >= 24 && cdiv(cw, 4) * cdiv(ch, 4) >= 16;
-    GLuint V = 0, M = 0;
-    if (wino) {
-      size_t nt = (size_t)cdiv(cw, 4) * cdiv(ch, 4);
-      V = gl_buffer(36 * c4 * nt * 16, NULL), M = gl_buffer(36 * c4 * nt * 16, NULL);
-    }
-    for (int k = 0; k < 8; k++) /* residual convs ping-pong; 8 is even so the result lands back in pp[0] */
-      if (wino) add_wino_res(r, pp[k % 2], &B[2 + k], pp[(k + 1) % 2], c4, ch, cw, V, M);
-      else add_conv(r, "res x8", pp[k % 2], &B[2 + k], pp[(k + 1) % 2], c4, 1, 1, ch, cw, ch, cw);
-
-    /* deconv + PixelShuffle -> (flow4, mask) at block input resolution */
-    float *dwt = pack_deconv(&B[10]);
-    GLuint dprog = gl_program(SRC_DECONV, "#define IC4 %d\n#define HI %d\n#define WI %d\n#define HO %d\n#define WO %d\n"
-                              "#define OO %d\n", c4, ch, cw, hs, ws, ro[bi]);
-    Step *ds = add_step(r, "deconv", dprog, cdiv(cw, 8), cdiv(ch, 8), 2,   /* z: output row parity */
-                        2.0 * 16 * 4 * c4 * 20 * ch * cw);
-    ds->buf[0] = pp[0];
-    ds->buf[1] = gl_buffer((size_t)16 * c4 * B[10].outc * 16, dwt);
-    ds->buf[2] = gl_buffer(B[10].outc * 4, B[10].b);
-    ds->buf[3] = r->res;
-    free(dwt);
+    if (shapes == 1) r->from[1][bi] = r->from[0][bi], r->to[1][bi] = r->to[0][bi];
   }
   r->block = -1;
   GLuint fprog = gl_program(SRC_FINAL, "#define W %d\n#define H %d\n%s", W, H, blocks);
@@ -255,6 +298,7 @@ static Rife *create(int h, int w, const char *model_dir, int uhd) {
 
   for (int i = 0; i < N_LAYERS; i++) free(L[i].w), free(L[i].b);
   free(L);
+  r->L = NULL;
   return r;
 }
 
@@ -284,16 +328,14 @@ static void push(Rife *r, const uint8_t *rgb) {
   r->count++;
 }
 
-static void rife_run(Rife *r, float timestep, int timed) {
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, r->img[r->prev]);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, r->img[r->last]);
-  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, r->res);
-  for (int i = 0; i < r->nsteps; i++) {
+static void run_steps(Rife *r, int from, int to, float timestep, int tta, int timed) {
+  for (int i = from; i < to; i++) {
     Step *s = &r->steps[i];
     for (int b = 0; b < 4; b++)
       if (s->buf[b]) glBindBufferBase(GL_SHADER_STORAGE_BUFFER, b, s->buf[b]);
     glUseProgram(s->prog);
     if (s->timestep_loc >= 0) glUniform1f(s->timestep_loc, timestep);
+    if (s->tta_loc >= 0) glUniform1i(s->tta_loc, tta);
     if (timed) {
       if (!s->query) glGenQueries(1, &s->query);
       glBeginQuery(GL_TIME_ELAPSED, s->query);
@@ -305,6 +347,32 @@ static void rife_run(Rife *r, float timestep, int timed) {
      * than its job timeout (amdgpu: 2 s): a 4K frame is about 1 s on an iGPU, so long runs are split by flushing. */
     if (s->flush) glFlush();
   }
+}
+
+static void bind_frames(Rife *r, int swapped) {
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, r->img[swapped ? r->last : r->prev]);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, r->img[swapped ? r->prev : r->last]);
+  glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, r->res);
+}
+
+static void rife_run(Rife *r, float timestep, int timed) {
+  int nv = r->nspatial * r->ntemporal;
+  if (nv == 1) {
+    bind_frames(r, 0);
+    run_steps(r, 0, r->nsteps, timestep, 0, timed);
+    return;
+  }
+  /* TTA: each block runs for every variant before the next block starts, adding into the canonical flow (deconv) */
+  for (int bi = 0; bi < N_BLOCKS; bi++)
+    for (int v = 0; v < nv; v++) {
+      int t = v % r->nspatial, swapped = v / r->nspatial, sh = t & 4 ? 1 : 0;
+      bind_frames(r, swapped);
+      run_steps(r, r->from[sh][bi], r->to[sh][bi], swapped ? 1.0f - timestep : timestep,
+                t | swapped << 3 | (v == 0) << 4, 0);
+      glFlush();   /* the steps' flush points assume one pass over them */
+    }
+  bind_frames(r, 0);
+  run_steps(r, r->nsteps - 1, r->nsteps, timestep, 0, 0);
 }
 
 /* Interpolated frame between the last two pushed frames, as tight RGB24. */
@@ -325,6 +393,13 @@ static void interpolate(Rife *r, float timestep, uint8_t *rgb_out) {
  * last dispatch so that reading them does not stall the pipeline. */
 static double time_ms(Rife *r, float timestep) {
   if (r->count < 2) die("push two frames first");
+  if (r->nspatial * r->ntemporal > 1) {   /* TTA runs steps more than once: no per-step queries, wall time */
+    glFinish();
+    double t0 = now_s();
+    rife_run(r, timestep, 0);
+    glFinish();
+    return (now_s() - t0) * 1e3;
+  }
   rife_run(r, timestep, 1);
   double total = 0;
   for (int i = 0; i < r->nsteps; i++) {
@@ -338,6 +413,7 @@ static double time_ms(Rife *r, float timestep) {
 }
 
 static void print_profile(const Rife *r) {
+  if (r->nspatial * r->ntemporal > 1) { printf("  (no per-stage profile with TTA)\n"); return; }
   for (int i = 0; i < r->nsteps && r->timed;) {
     const Step *s = &r->steps[i];
     double ms = 0;

@@ -34,12 +34,21 @@ typedef struct {
 #define KS(icb) ((size_t)(icb) * 48 + 16)   /* stride between the 36 input slices; + 1 cache line for L1 sets */
 #define SCRATCH (36 * KS(MAX_IC / 8) + (size_t)6 * 36 * MAX_OC)
 
+typedef struct {
+  Tensor t[MAX_TENSORS];
+  int nt;
+} Net;
+
 struct Esrgan {
   Model m;
   Layer *layers;
   int nh, nw;            /* window size the tensors were allocated for */
-  Tensor t[MAX_TENSORS];
-  int nt;
+  /* TTA (-x): every window also runs flipped and transposed (8 variants); a transposed variant of a window that is not
+   * square has tensors of its own (net[1]). acc: the outputs averaged in the window's orientation, 3 planes at 4x. */
+  int tta;
+  Net net[2];
+  Tensor *t;             /* the tensors of the variant running */
+  float *acc;
   float *scratch;        /* SCRATCH floats per thread */
   char device[64];
 };
@@ -54,9 +63,9 @@ static inline float *at(const Tensor *t, int cb, int y, int x) {
   return t->data + (size_t)cb * plane(t) + ((size_t)(y + 1) * padded(t->w) + (x + 1)) * 8;
 }
 
-static Tensor *new_tensor(Esrgan *e, int c, int h, int w) {
-  if (e->nt >= MAX_TENSORS) die("too many tensors");
-  Tensor *t = &e->t[e->nt++];
+static Tensor *new_tensor(Net *n, int c, int h, int w) {
+  if (n->nt >= MAX_TENSORS) die("too many tensors");
+  Tensor *t = &n->t[n->nt++];
   t->c = c, t->h = h, t->w = w;
   size_t bytes = (size_t)(c / 8) * plane(t) * sizeof(float);
   t->data = xalloc64(bytes);
@@ -65,8 +74,12 @@ static Tensor *new_tensor(Esrgan *e, int c, int h, int w) {
 }
 
 static void free_tensors(Esrgan *e) {
-  for (int i = 0; i < e->nt; i++) free64(e->t[i].data);
-  e->nt = 0;
+  for (int k = 0; k < 2; k++) {
+    for (int i = 0; i < e->net[k].nt; i++) free64(e->net[k].t[i].data);
+    e->net[k].nt = 0;
+  }
+  free(e->acc);
+  e->acc = NULL;
   e->nh = e->nw = 0;
 }
 
@@ -161,22 +174,31 @@ static void upsample(const Tensor *in, Tensor *out) {
 enum { IMG, FEAT, BODY, X, Y, Z, IN2, OUT2, IN4, OUT4 };   /* RRDBNet */
 enum { PING = 1, PONG };                                   /* SRVGGNetCompact */
 
+static void alloc_tensors(const Esrgan *e, Net *n, int h, int w) {
+  new_tensor(n, 8, h, w);
+  if (!e->m.blocks) {
+    new_tensor(n, 64, h, w);
+    new_tensor(n, 64, h, w);
+    return;
+  }
+  new_tensor(n, 64, h, w);
+  new_tensor(n, 64, h, w);
+  for (int i = 0; i < 3; i++) new_tensor(n, 192, h, w);
+  new_tensor(n, 64, 2 * h, 2 * w);
+  new_tensor(n, 64, 2 * h, 2 * w);
+  new_tensor(n, 64, 4 * h, 4 * w);
+  new_tensor(n, 64, 4 * h, 4 * w);
+}
+
 static void alloc_net(Esrgan *e, int h, int w) {
   free_tensors(e);
   e->nh = h, e->nw = w;
-  new_tensor(e, 8, h, w);
-  if (!e->m.blocks) {
-    new_tensor(e, 64, h, w);
-    new_tensor(e, 64, h, w);
-    return;
+  alloc_tensors(e, &e->net[0], h, w);
+  if (e->tta) {
+    if (h != w) alloc_tensors(e, &e->net[1], w, h);
+    e->acc = xmalloc_c((size_t)3 * SCALE * SCALE * h * w * sizeof(float));
   }
-  new_tensor(e, 64, h, w);
-  new_tensor(e, 64, h, w);
-  for (int i = 0; i < 3; i++) new_tensor(e, 192, h, w);
-  new_tensor(e, 64, 2 * h, 2 * w);
-  new_tensor(e, 64, 2 * h, 2 * w);
-  new_tensor(e, 64, 4 * h, 4 * w);
-  new_tensor(e, 64, 4 * h, 4 * w);
+  e->t = e->net[0].t;
 }
 
 /* Returns the 4x output, rgb in the first 3 channels. */
@@ -223,24 +245,41 @@ static const Tensor *run_srvgg(Esrgan *e) {
 
 static uint8_t to_u8(float v) { return (uint8_t)(v <= 0 ? 0 : v >= 1 ? 255 : v * 255.0f + 0.5f); }
 
+/* Channel k of the network's output at pixel (y, x) of the window's 4x output. */
+static inline float out_at(const Esrgan *e, const Tensor *r, int y, int x, int k) {
+  if (e->m.blocks) return at(r, 0, y, x)[k];
+  int c = k * 16 + (y % 4) * 4 + x % 4;   /* pixel shuffle plus the nearest-upsampled input */
+  return at(r, c / 8, y / 4, x / 4)[c % 8] + at(&e->t[IMG], 0, y / 4, x / 4)[k];
+}
+
 /* Write the valid region (window output pixels) of a window's result into the full image; (ox, oy) is where the
- * window's output starts there. */
+ * window's output starts there. With TTA the result is e->acc. */
 static void store(const Esrgan *e, const Tensor *r, uint8_t *out, int stride, int ox, int oy, const int valid[4]) {
-  const Tensor *img = &e->t[IMG];
+  size_t plane = (size_t)SCALE * SCALE * e->nh * e->nw;
   #pragma omp parallel for schedule(static)
   for (int y = valid[1]; y < valid[3]; y++) {
     for (int x = valid[0]; x < valid[2]; x++) {
       uint8_t *dst = out + ((size_t)(oy + y) * stride + ox + x) * 3;
-      for (int k = 0; k < 3; k++) {
-        if (e->m.blocks) {
-          dst[k] = to_u8(at(r, 0, y, x)[k]);
-        } else {   /* pixel shuffle plus the nearest-upsampled input */
-          int c = k * 16 + (y % 4) * 4 + x % 4;
-          dst[k] = to_u8(at(r, c / 8, y / 4, x / 4)[c % 8] + at(img, 0, y / 4, x / 4)[k]);
-        }
-      }
+      for (int k = 0; k < 3; k++)
+        dst[k] = to_u8(e->tta ? e->acc[k * plane + (size_t)y * SCALE * e->nw + x] : out_at(e, r, y, x, k));
     }
   }
+}
+
+/* TTA: add 1/8 of variant v's output (v: bit 0 flip x, bit 1 flip y, bit 2 transpose after the flips) to e->acc, in
+ * the window's orientation; the first variant stores it. */
+static void tta_add(const Esrgan *e, const Tensor *r, int v) {
+  int cw = SCALE * e->nw, ch = SCALE * e->nh, vw = v & 4 ? ch : cw, vh = v & 4 ? cw : ch;
+  size_t plane = (size_t)cw * ch;
+  #pragma omp parallel for schedule(static)
+  for (int y = 0; y < vh; y++)
+    for (int x = 0; x < vw; x++) {
+      int cx = v & 4 ? y : x, cy = v & 4 ? x : y;
+      if (v & 1) cx = cw - 1 - cx;
+      if (v & 2) cy = ch - 1 - cy;
+      float *a = e->acc + (size_t)cy * cw + cx;
+      for (int k = 0; k < 3; k++) a[k * plane] = (v ? a[k * plane] : 0.0f) + out_at(e, r, y, x, k) * 0.125f;
+    }
 }
 
 /* ------------------------------------------------------------------ API */
@@ -273,9 +312,10 @@ static Layer pack(const Weights *s) {
   return l;
 }
 
-static Esrgan *create(const char *model_dir, const char *name, int tile) {
+static Esrgan *create(const char *model_dir, const char *name, int tile, int tta) {
   Esrgan *e = xmalloc_c(sizeof *e);
   memset(e, 0, sizeof *e);
+  e->tta = tta;
   model_load(&e->m, model_dir, name, tile);
   e->layers = xmalloc_c((size_t)e->m.n * sizeof(Layer));
   for (int i = 0; i < e->m.n; i++) e->layers[i] = pack(&e->m.layers[i]);
@@ -304,11 +344,20 @@ static void upscale(Esrgan *e, const uint8_t *rgb, int w, int h, uint8_t *out) {
     for (int x0 = 0; x0 < w; x0 += g.tw) {
       int wx, wy, valid[4];
       model_window(&e->m, &g, w, h, x0, y0, &wx, &wy, valid);
-      Tensor *img = &e->t[IMG];
-      for (int y = 0; y < g.nh; y++)
-        for (int x = 0; x < g.nw; x++)
-          for (int k = 0; k < 3; k++) at(img, 0, y, x)[k] = rgb[((size_t)(wy + y) * w + wx + x) * 3 + k] / 255.0f;
-      const Tensor *r = e->m.blocks ? run_rrdb(e) : run_srvgg(e);
+      const Tensor *r = NULL;
+      for (int v = 0; v < (e->tta ? 8 : 1); v++) {   /* TTA: the window flipped (bits 0, 1), then transposed (bit 2) */
+        e->t = e->net[v & 4 && e->net[1].nt ? 1 : 0].t;
+        Tensor *img = &e->t[IMG];
+        for (int y = 0; y < img->h; y++)
+          for (int x = 0; x < img->w; x++) {
+            int cx = v & 4 ? y : x, cy = v & 4 ? x : y;
+            if (v & 1) cx = g.nw - 1 - cx;
+            if (v & 2) cy = g.nh - 1 - cy;
+            for (int k = 0; k < 3; k++) at(img, 0, y, x)[k] = rgb[((size_t)(wy + cy) * w + wx + cx) * 3 + k] / 255.0f;
+          }
+        r = e->m.blocks ? run_rrdb(e) : run_srvgg(e);
+        if (e->tta) tta_add(e, r, v);
+      }
       store(e, r, out, SCALE * w, SCALE * wx, SCALE * wy, valid);
     }
 }

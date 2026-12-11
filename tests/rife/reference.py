@@ -5,8 +5,11 @@ The reference that both backends are checked against: tests/rife/run.sh compares
 Pillow are installed (optional; skipped otherwise). Frames are padded with zeros to a multiple of 32 / scale, like
 tinyrife does.
 
-usage: reference.py MODEL_DIR img0.png img1.png out.png [scale] [timestep]
+usage: reference.py MODEL_DIR img0.png img1.png out.png [scale] [timestep] [tta]
        scale: 1 (default) or 0.5 (tinyrife -u); timestep: 0..1, default 0.5
+       tta: x, z or xz (tinyrife -x / -z): as rife-ncnn-vulkan, the network also runs on the frames flipped and
+       transposed (x) and swapped at 1 - timestep (z), and after every block the accumulated flow and mask are
+       averaged over these variants, mapped back to the frames as they are
 """
 import sys
 import numpy as np
@@ -14,11 +17,12 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 
-if len(sys.argv) not in (5, 6, 7):
+if len(sys.argv) not in (5, 6, 7, 8):
     sys.exit(__doc__)
 model_dir, p0, p1, pout = sys.argv[1:5]
 scale = float(sys.argv[5]) if len(sys.argv) > 5 else 1.0
 ts = float(sys.argv[6]) if len(sys.argv) > 6 else 0.5
+tta = sys.argv[7] if len(sys.argv) > 7 else ""
 torch.set_grad_enabled(False)
 
 C = [192, 128, 96, 64]
@@ -83,16 +87,67 @@ i0 = F.pad(i0, (0, W - w, 0, H - h))
 i1 = F.pad(i1, (0, W - w, 0, H - h))
 tmap = torch.full((1, 1, H, W), ts)
 
+# variants: (flip x, flip y, transpose, frames swapped); the transpose comes after the flips
+variants = [(t & 1, t & 2, t & 4, sw) for sw in ((0, 1) if "z" in tta else (0,)) for t in (range(8) if "x" in tta else (0,))]
+
+
+def to_variant(x, v, flow=False, mask=False):
+    fx, fy, tr, sw = v
+    if flow:
+        if sw:
+            x = x[:, [2, 3, 0, 1]]
+        x = x * torch.tensor([-1.0 if fx else 1.0, -1.0 if fy else 1.0] * 2).view(1, 4, 1, 1)
+    if mask and sw:
+        x = -x
+    if fx:
+        x = x.flip(3)
+    if fy:
+        x = x.flip(2)
+    if tr:
+        x = x.transpose(2, 3)
+        if flow:
+            x = x[:, [1, 0, 3, 2]]
+    return x
+
+
+def to_canon(x, v, flow=False, mask=False):
+    fx, fy, tr, sw = v
+    if tr:
+        x = x.transpose(2, 3)
+        if flow:
+            x = x[:, [1, 0, 3, 2]]
+    if fy:
+        x = x.flip(2)
+    if fx:
+        x = x.flip(3)
+    if flow:
+        x = x * torch.tensor([-1.0 if fx else 1.0, -1.0 if fy else 1.0] * 2).view(1, 4, 1, 1)
+        if sw:
+            x = x[:, [2, 3, 0, 1]]
+    if mask and sw:
+        x = -x
+    return x
+
+
 flow = mask = None
 for i, s in enumerate([8 / scale, 4 / scale, 2 / scale, 1 / scale]):
-    if flow is None:
-        x = interp(torch.cat([i0, i1, tmap], 1), 1 / s)
-    else:
-        x = interp(torch.cat([warp(i0, flow[:, :2]), warp(i1, flow[:, 2:4]), tmap, mask], 1), 1 / s)
-        x = torch.cat([x, interp(flow, 1 / s) / s], 1)
-    t = interp(ifblock(blocks[i], x), s)
-    f, m = t[:, :4] * s, t[:, 4:5]
-    flow, mask = (f, m) if flow is None else (flow + f, mask + m)
+    fsum = msum = 0
+    for v in variants:
+        a, b = to_variant(i1 if v[3] else i0, v), to_variant(i0 if v[3] else i1, v)
+        tm = to_variant(torch.full_like(tmap, 1 - ts if v[3] else ts), v)
+        if flow is None:
+            x = interp(torch.cat([a, b, tm], 1), 1 / s)
+        else:
+            fv, mv = to_variant(flow, v, flow=True), to_variant(mask, v, mask=True)
+            x = interp(torch.cat([warp(a, fv[:, :2]), warp(b, fv[:, 2:4]), tm, mv], 1), 1 / s)
+            x = torch.cat([x, interp(fv, 1 / s) / s], 1)
+        t = interp(ifblock(blocks[i], x), s)
+        f, m = t[:, :4] * s, t[:, 4:5]
+        if flow is not None:
+            f, m = fv + f, mv + m
+        fsum = fsum + to_canon(f, v, flow=True)
+        msum = msum + to_canon(m, v, mask=True)
+    flow, mask = fsum / len(variants), msum / len(variants)
 
 m = torch.sigmoid(mask)
 out = warp(i0, flow[:, :2]) * m + warp(i1, flow[:, 2:4]) * (1 - m)

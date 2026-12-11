@@ -1,9 +1,16 @@
+// #include common
 
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(std430, binding = 0) readonly buffer In  { vec4 inp[]; };   // IC4 x HI x WI
 layout(std430, binding = 1) readonly buffer Wt  { vec4 wt[]; };    // [ky][kx][ic4][oc24] vec4 over ic
 layout(std430, binding = 2) readonly buffer Bs  { float bias[]; }; // [24]
-layout(std430, binding = 3) writeonly buffer Out { vec4 outp[]; }; // at vec4 OO: 2 x HO x WO : (flow4) (mask, 0, 0, 0)
+// at vec4 OO: 2 x HO x WO : (flow4) (mask, 0, 0, 0). With TTA, 2 x CHO x CWO in the canonical orientation, where each
+// variant adds its output (mapped back, x TTA_W) and the first one stores it.
+#if TTA
+layout(std430, binding = 3) buffer Out { vec4 outp[]; };
+#else
+layout(std430, binding = 3) writeonly buffer Out { vec4 outp[]; };
+#endif
 void main() {
   int j = int(gl_GlobalInvocationID.x), i = int(gl_GlobalInvocationID.y);
   int py = int(gl_WorkGroupID.z);             // one output row parity per workgroup: half the accumulators
@@ -29,7 +36,18 @@ void main() {
   }
   for (int px = 0; px < 2; px++) for (int sub = 0; sub < 4; sub++) {
     int Y = 2 * (2 * i + py) + (sub >> 1), X = 2 * (2 * j + px) + (sub & 1);
-    outp[OO + Y * WO + X] = vec4(acc[px][sub], acc[px][4 + sub], acc[px][8 + sub], acc[px][12 + sub]);
-    outp[OO + (HO + Y) * WO + X] = vec4(acc[px][16 + sub], 0.0, 0.0, 0.0);
+    vec4 f = vec4(acc[px][sub], acc[px][4 + sub], acc[px][8 + sub], acc[px][12 + sub]);
+    float m = acc[px][16 + sub];
+#if TTA
+    ivec2 c = to_canon(X, Y, CWO, CHO);
+    int o = OO + c.y * CWO + c.x, om = o + CHO * CWO;
+    f = flow_to_canon(f) * TTA_W, m *= mask_sign() * TTA_W;
+    if ((tta & 16) == 0) f += outp[o], m += outp[om].x;
+    outp[o] = f;
+    outp[om] = vec4(m, 0.0, 0.0, 0.0);
+#else
+    outp[OO + Y * WO + X] = f;
+    outp[OO + (HO + Y) * WO + X] = vec4(m, 0.0, 0.0, 0.0);
+#endif
   }
 }

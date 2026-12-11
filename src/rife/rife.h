@@ -8,13 +8,18 @@
 
 typedef struct Rife Rife;
 
+/* Test-time augmentation, as rife-ncnn-vulkan's -x and -z: after every IFBlock the flow and mask are averaged over the
+ * network's estimates for the frames flipped and transposed (8 orientations) and/or swapped at 1 - timestep. Costs 8x,
+ * 2x or 16x the work. */
+enum { RIFE_TTA_SPATIAL = 1, RIFE_TTA_TEMPORAL = 2 };
+
 typedef struct {
   /* Check that the backend can run (gpu_id -1: automatic). NULL on success, else why not. */
   const char *(*init)(int gpu_id);
   /* A pipeline for h x w frames; model_dir holds flownet.bin. uhd: run the flow network at half resolution
-   * (Practical-RIFE's scale = 0.5; only the final warp is at full resolution), for 4K or large motion. Exits with a
-   * message if it cannot be set up. */
-  Rife *(*create)(int h, int w, const char *model_dir, int uhd);
+   * (Practical-RIFE's scale = 0.5; only the final warp is at full resolution), for 4K or large motion. tta: RIFE_TTA_*
+   * flags. Exits with a message if it cannot be set up. */
+  Rife *(*create)(int h, int w, const char *model_dir, int uhd, int tta);
   void (*destroy)(Rife *r);
   const char *(*name)(const Rife *r);   /* what is running it, for logs */
   /* Hand over the next frame. Interpolation is between the last two pushed frames, so each frame is converted once. */

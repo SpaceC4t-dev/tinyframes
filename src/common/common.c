@@ -522,3 +522,64 @@ int parse_jobs(const char *s) {
   }
   return save >= 1 && save <= 64 ? save : -1;
 }
+
+/* ---- progress bar ---- */
+
+void progress_start(Progress *p, int total, const char *unit, int on) {
+  *p = (Progress){.total = total, .unit = unit, .on = on && isatty(fileno(stderr)), .t0 = now_s(), .last = -1};
+  progress_update(p, 0);
+}
+
+static void hms(char *buf, size_t n, double s) {   /* 01:05, or 1:02:05 past an hour */
+  long t = (long)(s + 0.5);
+  if (t >= 3600) snprintf(buf, n, "%ld:%02ld:%02ld", t / 3600, t / 60 % 60, t % 60);
+  else snprintf(buf, n, "%02ld:%02ld", t / 60, t % 60);
+}
+
+void progress_update(Progress *p, int done) {
+  if (!p->on) return;
+  double now = now_s(), el = now - p->t0;
+  if (done < p->total && now - p->last < 0.1) return;
+  p->last = now;
+  enum { W = 25 };
+  static const char *part[8] = {" ", "▏", "▎", "▍", "▌", "▋", "▊", "▉"};
+  double f = p->total ? (double)done / p->total : 1;
+  int eighths = (int)(f * W * 8), full = eighths / 8;
+  char bar[W * 3 + 1] = "", *b = bar;
+  for (int i = 0; i < full; i++) b += sprintf(b, "█");
+  if (full < W) b += sprintf(b, "%s", part[eighths % 8]);
+  int cells = full + (full < W);
+  char elapsed[16], left[16] = "?", rate[32];
+  hms(elapsed, sizeof elapsed, el);
+  snprintf(rate, sizeof rate, "?%s/s", p->unit);
+  if (done > 0 && el > 0) {
+    double r = done / el;
+    hms(left, sizeof left, (p->total - done) / r);
+    if (r >= 1) snprintf(rate, sizeof rate, "%.2f%s/s", r, p->unit);
+    else snprintf(rate, sizeof rate, "%.2fs/%s", 1 / r, p->unit);
+  }
+  char line[256];
+  int n = snprintf(line, sizeof line, "\r%3d%%|%s%*s| %d/%d [%s<%s, %s]", (int)(f * 100), bar, W - cells, "", done,
+                   p->total, elapsed, left, rate);
+  int len = n - 1 - (int)(b - bar) + cells;   /* on-screen width: each bar character is several bytes */
+  fputs(line, stderr);
+  if (len < p->len) fprintf(stderr, "%*s", p->len - len, "");
+  fflush(stderr);
+  p->len = len > p->len ? len : p->len;
+  progress_shown = 1;
+}
+
+void progress_clear(Progress *p) {
+  if (!p->on || !progress_shown) return;
+  fprintf(stderr, "\r%*s\r", p->len, "");
+  progress_shown = 0;
+  p->last = -1;
+}
+
+void progress_end(Progress *p) {
+  if (!p->on) return;
+  p->last = -1;
+  progress_update(p, p->total);
+  fputc('\n', stderr);
+  progress_shown = 0;
+}

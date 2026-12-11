@@ -23,11 +23,13 @@ Usage: tinyesrgan -i infile -o outfile [options]...
 
   -h                   show this help
   -V                   show the version
-  -v                   verbose output (with the GPU: also GPU time per kind of shader)
+  -v                   verbose output: a line per image instead of the progress bar, and with the GPU,
+                       GPU time per kind of shader
   -i input-path        input image path (jpg/png) or directory
   -o output-path       output image path (jpg/png) or directory
   -s scale             upscale ratio (2, 3, 4. default=4)
   -t tile-size         tile size (>=32/0=auto, default=0)
+  -x                   TTA mode: average over 8 flips/rotations (8x slower)
   -m model-path        folder with the models (default=models next to the program)
   -n model-name        realesr-animevideov3 (default) | realesrgan-x4plus | realesrgan-x4plus-anime |
                        realesrnet-x4plus (not downloaded by fetch_models.sh)
@@ -38,7 +40,9 @@ Usage: tinyesrgan -i infile -o outfile [options]...
 
 With `-g` unset the GPU is used, falling back to the CPU.
 
-Differences from realesrgan-ncnn-vulkan: no webp, no TTA (`-x`), and one GPU at a time.
+Differences from realesrgan-ncnn-vulkan: no webp, and one GPU at a time.
+TTA (`-x`) works as in realesrgan-ncnn-vulkan: every tile is also upscaled flipped and transposed (8 orientations), and
+the 8 outputs are averaged before they are rounded to 8 bits. It takes 8x the time.
 Transparency is kept in PNG output (the alpha channel is upscaled with bicubic, not by the model).
 `-s 2` and `-s 3` run the 4x model and downscale the result (bicubic). `realesrnet-x4plus` is not part of the fetched
 release; put `realesrnet-x4plus.bin` in the model folder to use it.

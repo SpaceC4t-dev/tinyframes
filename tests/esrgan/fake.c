@@ -7,8 +7,8 @@ struct Esrgan { int unused; };
 
 static const char *init(int gpu_id) { return gpu_id > 0 ? "no such GPU id" : NULL; }
 
-static Esrgan *create(const char *model_dir, const char *name, int tile) {
-  (void)model_dir; (void)name; (void)tile;
+static Esrgan *create(const char *model_dir, const char *name, int tile, int tta) {
+  (void)model_dir; (void)name; (void)tile; (void)tta;
   return xmalloc_c(sizeof(Esrgan));
 }
 

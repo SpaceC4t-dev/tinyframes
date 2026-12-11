@@ -1,4 +1,7 @@
-// window (W x H at `off`) of a tight RGB24 image (`iw` wide, bytes in a uint SSBO) -> one vec4 plane (rgb, 0)
+// window (W x H at `off`) of a tight RGB24 image (`iw` wide, bytes in a uint SSBO) -> one vec4 plane (rgb, 0).
+// With TTA, in the orientation of variant `tta` of the CW x CH window.
+// #include common
+
 layout(local_size_x = 8, local_size_y = 8) in;
 layout(std430, binding = 0) readonly buffer Raw { uint raw[]; };
 layout(std430, binding = 3) writeonly buffer Out { vec4 outp[]; };
@@ -7,6 +10,11 @@ uint byte_at(int i) { return (raw[i >> 2] >> uint((i & 3) * 8)) & 0xffu; }
 void main() {
   int x = int(gl_GlobalInvocationID.x), y = int(gl_GlobalInvocationID.y);
   if (x >= W || y >= H) return;
+#if TTA
+  ivec2 p = to_canon(x, y, CW, CH);
+  int i = ((off.y + p.y) * iw + off.x + p.x) * 3;
+#else
   int i = ((off.y + y) * iw + off.x + x) * 3;
+#endif
   outp[y * W + x] = vec4(vec3(byte_at(i), byte_at(i + 1), byte_at(i + 2)) / 255.0, 0.0);
 }

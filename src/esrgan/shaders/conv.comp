@@ -4,12 +4,18 @@
 // nearest 4x of the input image (SRVGGNetCompact tail), RGBA8.  RGBA8 outputs go to a full-size image at `dst_off`,
 // clipped to the tile's valid region `valid` (x0, y0, x1, y1 in tile output pixels).
 // Tensors are SSBOs of vec4, index ((c4 * H + y) * W + x), 4 channels per vec4.
+// With TTA the RGBA8 outputs instead add 1/8 of the result (vec4 per pixel) into the CWO x CHO tile output in the
+// tile's own orientation (the first variant stores it), and tta_store.comp writes it out.
+// #include common
+
 layout(local_size_x = LX, local_size_y = LY, local_size_z = 1) in;
 layout(std430, binding = 0) readonly buffer In  { vec4 inp[]; };
 layout(std430, binding = 1) readonly buffer Wt  { mat4 wt[]; };    // [oc4][ic4][9], column i = input ch i
 layout(std430, binding = 2) readonly buffer Bs  { vec4 bias[]; };  // [oc4]
 #if OUT == 0
 layout(std430, binding = 3) writeonly buffer Out { vec4 outp[]; };
+#elif TTA
+layout(std430, binding = 3) buffer Out { vec4 outp[]; };
 #else
 layout(std430, binding = 3) writeonly buffer Out { uint outp[]; };
 uniform ivec2 dst_off; uniform ivec4 valid; uniform int dst_w;
@@ -27,6 +33,20 @@ layout(std430, binding = 6) readonly buffer Slope { vec4 slope[]; };
 layout(std430, binding = 7) readonly buffer Img { vec4 img[]; };
 #endif
 const int HP = HI / UP, WP = WI / UP;   // physical input size
+#if OUT != 0
+void store(int X, int Y, vec3 c) {
+#if TTA
+  ivec2 p = to_canon(X, Y, CWO, CHO);
+  int i = p.y * CWO + p.x;
+  c *= 0.125;
+  if ((tta & 16) == 0) c += outp[i].rgb;
+  outp[i] = vec4(c, 0.0);
+#else
+  if (X >= valid.x && X < valid.z && Y >= valid.y && Y < valid.w)
+    outp[(dst_off.y + Y) * dst_w + dst_off.x + X] = packUnorm4x8(vec4(c, 1.0));
+#endif
+}
+#endif
 uniform int row0;                       // first workgroup row: large convs are dispatched in bands of rows
 
 void main() {
@@ -76,15 +96,12 @@ void main() {
 #if OUT == 0
     for (int t = 0; t < OT; t++) outp[((OCO + og0 + t) * HI + oy) * WI + ox] = acc[t][p];
 #elif OUT == 1
-    if (ox >= valid.x && ox < valid.z && oy >= valid.y && oy < valid.w)
-      outp[(dst_off.y + oy) * dst_w + dst_off.x + ox] = packUnorm4x8(vec4(acc[0][p].rgb, 1.0));
+    store(ox, oy, acc[0][p].rgb);
 #else
     vec3 base = img[oy * WI + ox].rgb;
     for (int s = 0; s < 16; s++) {
-      int X = ox * 4 + (s & 3), Y = oy * 4 + (s >> 2);
-      if (X < valid.x || X >= valid.z || Y < valid.y || Y >= valid.w) continue;
-      vec3 c = vec3(acc[s >> 2][p][s & 3], acc[4 + (s >> 2)][p][s & 3], acc[8 + (s >> 2)][p][s & 3]) + base;
-      outp[(dst_off.y + Y) * dst_w + dst_off.x + X] = packUnorm4x8(vec4(c, 1.0));
+      store(ox * 4 + (s & 3), oy * 4 + (s >> 2),
+            vec3(acc[s >> 2][p][s & 3], acc[4 + (s >> 2)][p][s & 3], acc[8 + (s >> 2)][p][s & 3]) + base);
     }
 #endif
   }
