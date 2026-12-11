@@ -56,7 +56,7 @@ static void run_pair(const Options *o) {
 
   const RifeBackend *be = open_backend(o);
   Rife *r = be->create(h, w, o->model, o->uhd);
-  if (o->verbose) fprintf(stderr, "backend: %s\n", be->name(r));
+  if (o->verbose) fprintf(stderr, "tinyrife %s, backend: %s\n", TF_VERSION, be->name(r));
   uint8_t *out = xmalloc_c((size_t)h * w * 3);
   be->push(r, a);
   be->push(r, b);
@@ -121,7 +121,7 @@ static void run_dir(const Options *o) {
 
   const RifeBackend *be = open_backend(o);
   Rife *r = be->create(l.h, l.w, o->model, o->uhd);
-  if (o->verbose) fprintf(stderr, "backend: %s\n", be->name(r));
+  if (o->verbose) fprintf(stderr, "tinyrife %s, backend: %s\n", TF_VERSION, be->name(r));
   size_t nbytes = (size_t)l.h * l.w * 3;
 
   q_init(&l.q, AHEAD);

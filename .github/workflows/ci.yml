@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ['v*']   # a version tag also publishes a release with the Linux and Windows archives
   pull_request:
 
 permissions:
@@ -25,3 +26,98 @@ jobs:
       # GPU cases are skipped when the runner has no OpenGL 4.3 device
       - run: make -j"$(nproc)" test
       - run: make -j"$(nproc)" sanitize
+
+  # The Linux archive, built on an older glibc (2.35) so that it runs on most current distributions, with libgomp
+  # linked in; the tests run against the binaries that ship.
+  linux-dist:
+    runs-on: ubuntu-latest
+    container: ubuntu:22.04
+    timeout-minutes: 30
+    steps:
+      - run: apt-get update && apt-get install -y --no-install-recommends gcc make git curl ca-certificates unzip
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0   # tags, for the version
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/cache@v6
+        with:
+          path: models
+          key: models-${{ hashFiles('fetch_models.sh') }}
+      - run: ./fetch_models.sh
+      - run: make -j"$(nproc)" OMP=-Wl,-Bstatic,-lgomp,-Bdynamic test dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-x64
+          path: dist/*.tar.gz
+
+  # The Windows archive, cross-compiled with mingw-w64, and the test programs for the windows job below.
+  windows-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: sudo apt-get update && sudo apt-get install -y mingw-w64 zip
+      - uses: actions/cache@v6
+        with:
+          path: models
+          key: models-${{ hashFiles('fetch_models.sh') }}
+      - run: ./fetch_models.sh
+      - run: make lint CC=x86_64-w64-mingw32-gcc
+      - run: >-
+          make -j"$(nproc)" CC=x86_64-w64-mingw32-gcc dist build/rife/fake.exe build/esrgan/fake.exe
+          build/rife/test_kernels.exe build/pngdiff.exe
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-x64
+          path: dist/*.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-tests
+          path: |
+            build/rife/fake.exe
+            build/esrgan/fake.exe
+            build/rife/test_kernels.exe
+            build/pngdiff.exe
+
+  # The Windows programs on Windows: the archive as shipped (its models included), and the test suite from Git Bash.
+  # The runner has no OpenGL 4.3 GPU, so the GPU cases are skipped.
+  windows:
+    needs: windows-build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - run: git config --global core.autocrlf false   # the shell scripts must keep their LF line endings
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-x64
+      - uses: actions/download-artifact@v8
+        with:
+          name: windows-tests
+          path: build
+      - run: |
+          unzip -q tinyframes-*-windows-x64.zip
+          mv tinyframes-*-windows-x64/tinyrife.exe tinyframes-*-windows-x64/tinyesrgan.exe tinyframes-*-windows-x64/models .
+      - run: build/rife/test_kernels.exe
+      - run: tests/rife/run.sh
+      - run: tests/esrgan/run.sh
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, linux-dist, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: '*-x64'
+          merge-multiple: true
+      - run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --generate-notes ./*.tar.gz ./*.zip
+        env:
+          GH_TOKEN: ${{ github.token }}

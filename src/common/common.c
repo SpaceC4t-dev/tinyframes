@@ -6,12 +6,34 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <direct.h>
+#include <windows.h>
+#define mkdir(path, mode) _mkdir(path)
+#endif
+#ifndef O_BINARY
+#define O_BINARY 0
+#endif
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include "stb_image.h"
 #include "stb_image_write.h"
 #include "common.h"
+
+#ifdef _WIN32
+/* Paths and messages are UTF-8 (the manifest sets the process code page, src/common/win.manifest); make the console
+ * show them so. */
+__attribute__((constructor)) static void utf8_console(void) { SetConsoleOutputCP(CP_UTF8); }
+#endif
+
+static int is_sep(char c) {
+#ifdef _WIN32
+  return c == '/' || c == '\\';
+#else
+  return c == '/';
+#endif
+}
 
 void *xmalloc_c(size_t bytes) {
   void *p = malloc(bytes ? bytes : 1);
@@ -86,18 +108,37 @@ int is_dir(const char *path) {
   return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+#ifdef _WIN32
+/* stat() has no inode numbers on Windows: compare volume and file index instead */
+static int file_id(const char *path, BY_HANDLE_FILE_INFORMATION *info) {
+  HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                         FILE_FLAG_BACKUP_SEMANTICS, NULL);   /* the flag lets it open directories too */
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  int ok = GetFileInformationByHandle(h, info) != 0;
+  CloseHandle(h);
+  return ok;
+}
+
+int same_file(const char *a, const char *b) {
+  BY_HANDLE_FILE_INFORMATION x, y;
+  return file_id(a, &x) && file_id(b, &y) && x.dwVolumeSerialNumber == y.dwVolumeSerialNumber &&
+         x.nFileIndexHigh == y.nFileIndexHigh && x.nFileIndexLow == y.nFileIndexLow;
+}
+#else
 int same_file(const char *a, const char *b) {
   struct stat x, y;
   return stat(a, &x) == 0 && stat(b, &y) == 0 && x.st_dev == y.st_dev && x.st_ino == y.st_ino;
 }
+#endif
 
 void make_dirs(const char *path) {
   char *p = fmt_alloc("%s", path);
   for (char *s = p + 1; *s; s++) {
-    if (*s != '/') continue;
+    if (!is_sep(*s) || is_sep(s[-1]) || s[-1] == ':') continue;   /* not after "C:" or a second separator */
+    char c = *s;
     *s = 0;
-    if (mkdir(p, 0777) != 0 && errno != EEXIST) die("cannot create %s: %s", p, strerror(errno));
-    *s = '/';
+    if (mkdir(p, 0777) != 0 && errno != EEXIST && !is_dir(p)) die("cannot create %s: %s", p, strerror(errno));
+    *s = c;
   }
   if (mkdir(p, 0777) != 0 && errno != EEXIST) die("cannot create %s: %s", p, strerror(errno));
   if (!is_dir(p)) die("%s is not a directory", p);
@@ -106,7 +147,9 @@ void make_dirs(const char *path) {
 
 const char *path_ext(const char *path) {
   const char *dot = strrchr(path, '.');
-  if (!dot || strchr(dot, '/')) return NULL;
+  if (!dot) return NULL;
+  for (const char *s = dot; *s; s++)
+    if (is_sep(*s)) return NULL;
   if (!strcasecmp(dot, ".png")) return "png";
   if (!strcasecmp(dot, ".jpg") || !strcasecmp(dot, ".jpeg")) return "jpg";
   return NULL;
@@ -136,10 +179,17 @@ char **list_images(const char *dir, int *count) {
 
 char *exe_relative(const char *name) {
   char exe[4096];
+#ifdef _WIN32
+  DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
+  if (n == 0 || n >= sizeof exe) return fmt_alloc("%s", name);
+#else
   ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
   if (n <= 0) return fmt_alloc("%s", name);
   exe[n] = 0;
-  char *slash = strrchr(exe, '/');
+#endif
+  char *slash = NULL;
+  for (char *s = exe; *s; s++)
+    if (is_sep(*s)) slash = s;
   if (!slash) return fmt_alloc("%s", name);
   *slash = 0;
   return fmt_alloc("%s/%s", exe, name);
@@ -282,9 +332,9 @@ const char *saver_error(void) {
 
 static int copy_file(const char *src, const char *dst) {
   if (same_file(src, dst)) return 0;   /* opening it for writing would destroy it */
-  int in = open(src, O_RDONLY);
+  int in = open(src, O_RDONLY | O_BINARY);
   if (in < 0) return -1;
-  int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0644);
   if (out < 0) { close(in); return -1; }
   char buf[1 << 15];
   int rc = 0;

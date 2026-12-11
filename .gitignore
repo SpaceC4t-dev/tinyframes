@@ -6,3 +6,6 @@ inputs/
 outputs/
 *.o
 *.bak
+dist/
+/tinyrife.exe
+/tinyesrgan.exe

@@ -59,14 +59,13 @@ static Tensor *new_tensor(Esrgan *e, int c, int h, int w) {
   Tensor *t = &e->t[e->nt++];
   t->c = c, t->h = h, t->w = w;
   size_t bytes = (size_t)(c / 8) * plane(t) * sizeof(float);
-  t->data = aligned_alloc(64, (bytes + 63) & ~(size_t)63);
-  if (!t->data) die("out of memory (%zu MiB)", bytes >> 20);
+  t->data = xalloc64(bytes);
   memset(t->data, 0, bytes);
   return t;
 }
 
 static void free_tensors(Esrgan *e) {
-  for (int i = 0; i < e->nt; i++) free(e->t[i].data);
+  for (int i = 0; i < e->nt; i++) free64(e->t[i].data);
   e->nt = 0;
   e->nh = e->nw = 0;
 }
@@ -281,17 +280,16 @@ static Esrgan *create(const char *model_dir, const char *name, int tile) {
   e->layers = xmalloc_c((size_t)e->m.n * sizeof(Layer));
   for (int i = 0; i < e->m.n; i++) e->layers[i] = pack(&e->m.layers[i]);
   size_t bytes = (size_t)omp_get_max_threads() * SCRATCH * sizeof(float);
-  e->scratch = aligned_alloc(64, (bytes + 63) & ~(size_t)63);
-  if (!e->scratch) die("out of memory");
+  e->scratch = xalloc64(bytes);
   snprintf(e->device, sizeof e->device, "CPU, AVX2, %d threads", omp_get_max_threads());
   return e;
 }
 
 static void destroy(Esrgan *e) {
   free_tensors(e);
-  for (int i = 0; i < e->m.n; i++) free(e->layers[i].u), free(e->layers[i].bias), free(e->layers[i].slope);
+  for (int i = 0; i < e->m.n; i++) free64(e->layers[i].u), free(e->layers[i].bias), free(e->layers[i].slope);
   free(e->layers);
-  free(e->scratch);
+  free64(e->scratch);
   model_free(&e->m);
   free(e);
 }

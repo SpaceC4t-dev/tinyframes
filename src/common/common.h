@@ -11,8 +11,19 @@
 #include <string.h>
 #include <time.h>
 
+/* printf format checking; mingw's printf (the Makefile selects it on Windows) is gnu_printf, not the MS one */
+#ifdef __MINGW_PRINTF_FORMAT
+#define PRINTF_LIKE(f, a) __attribute__((format(__MINGW_PRINTF_FORMAT, f, a)))
+#else
+#define PRINTF_LIKE(f, a) __attribute__((format(printf, f, a)))
+#endif
+
+#ifndef TF_VERSION
+#define TF_VERSION "dev"   /* the Makefile passes git describe */
+#endif
+
 /* Print a message to stderr and exit(1). */
-__attribute__((noreturn, format(printf, 1, 2))) static inline void die(const char *fmt, ...) {
+__attribute__((noreturn)) PRINTF_LIKE(1, 2) static inline void die(const char *fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
   vfprintf(stderr, fmt, ap);
@@ -28,7 +39,20 @@ static inline double now_s(void) {
 }
 
 void *xmalloc_c(size_t bytes);
-__attribute__((format(printf, 1, 2))) char *fmt_alloc(const char *fmt, ...);
+
+/* 64-byte aligned memory for the AVX2 code, uninitialized; release it with free64(), never free(). Not
+ * aligned_alloc(), which Windows lacks; a mismatched free() shows up as a bad free under AddressSanitizer. */
+static inline void *xalloc64(size_t bytes) {
+  uint8_t *p = malloc(bytes + 64 + sizeof(void *));
+  if (!p) die("out of memory (%zu MiB)", bytes >> 20);
+  void **a = (void **)(((uintptr_t)p + sizeof(void *) + 63) & ~(uintptr_t)63);
+  a[-1] = p;
+  return a;
+}
+static inline void free64(void *a) {
+  if (a) free(((void **)a)[-1]);
+}
+PRINTF_LIKE(1, 2) char *fmt_alloc(const char *fmt, ...);
 
 /* ---- bounded blocking queue ---- */
 typedef struct {

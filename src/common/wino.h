@@ -7,6 +7,7 @@
 #include <assert.h>
 #include <immintrin.h>
 #include <stdlib.h>
+#include "common.h"
 
 /* 1-D B^T (6 -> 6) */
 #define WINO_BT(d0, d1, d2, d3, d4, d5, r0, r1, r2, r3, r4, r5) do { \
@@ -57,8 +58,7 @@ static float *wino_weights(const float *raw, int OC, int IC, int m) {
   int T = m + 2, K = T * T;
   int nob = OC / 16;
   size_t n = (size_t)K * OC * IC;
-  float *U = (float *)aligned_alloc(64, (n * sizeof(float) + 63) & ~(size_t)63);
-  assert(U);
+  float *U = (float *)xalloc64(n * sizeof(float));   /* free64() it */
   for (int oc = 0; oc < OC; oc++) {
     for (int ic = 0; ic < IC; ic++) {
       const float *g = raw + ((size_t)oc * IC + ic) * 9;

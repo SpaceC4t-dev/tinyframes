@@ -1,10 +1,12 @@
 /* Headless OpenGL 4.3 compute context, shared by tinyrife and tinyesrgan (glctx.c).
- * No GL/EGL headers and nothing to link: libEGL is dlopen()ed and every GL entry point comes from eglGetProcAddress. */
+ * No GL headers. Linux: nothing to link, libEGL is dlopen()ed and every GL entry point comes from eglGetProcAddress.
+ * Windows: WGL on a hidden window, entry points from wglGetProcAddress (opengl32.dll for the OpenGL 1.1 ones). */
 #ifndef GLCTX_H
 #define GLCTX_H
 
 #include <stddef.h>
 #include <stdint.h>
+#include "common.h"   /* PRINTF_LIKE */
 
 typedef unsigned GLuint, GLenum, GLbitfield;
 typedef int GLint, GLsizei;
@@ -56,7 +58,7 @@ const char *gl_init(int gpu_id);
 void gl_shutdown(void);   /* releases the context and with it every GL object */
 
 /* Compile (once per distinct source) a compute shader: "#version 430", then the printf-formatted #define lines, then body. */
-__attribute__((format(printf, 2, 3))) GLuint gl_program(const char *body, const char *defines_fmt, ...);
+PRINTF_LIKE(2, 3) GLuint gl_program(const char *body, const char *defines_fmt, ...);
 void gl_programs_clear(void);
 
 GLuint gl_buffer(size_t bytes, const void *data);   /* shader storage buffer; dies if it cannot be allocated */

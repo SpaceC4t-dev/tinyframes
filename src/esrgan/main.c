@@ -175,7 +175,7 @@ int main(int argc, char **argv) {
   const EsrganBackend *be = open_backend(&o);
   char *default_models = exe_relative("models");
   Esrgan *e = be->create(o.model_dir ? o.model_dir : default_models, o.model, o.tile);
-  if (o.verbose) fprintf(stderr, "device: %s\n", be->device(e));
+  if (o.verbose) fprintf(stderr, "tinyesrgan %s, device: %s\n", TF_VERSION, be->device(e));
   if (o.verbose && be->profile) be->profile(e);
 
   q_init(&l.q, AHEAD);

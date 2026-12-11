@@ -60,6 +60,10 @@ mkdir "$T/corrupt"; head -c 100 tests/data/tiny0.png > "$T/corrupt/a.png"; cp te
 rejects "reports a corrupt image" "a.png: truncated image" $B/fake -i "$T/corrupt" -o "$T/e2"
 rejects "says why an input is unreadable" "README.md: not a PNG or JPEG image" $B/fake -i README.md -o "$T/e.png"
 [ -f "$T/e2/b.png" ] && ok "carries on after a corrupt image" || bad "carries on after a corrupt image"
+# file names beyond ASCII (on Windows this needs the UTF-8 code page from src/common/win.manifest)
+mkdir "$T/zażółć"; cp tests/data/tiny0.png "$T/zażółć/ćma.png"
+check "UTF-8 file names" $B/fake -i "$T/zażółć" -o "$T/zażółć/wynik"
+[ -f "$T/zażółć/wynik/ćma.png" ] && ok "UTF-8 output name" || bad "UTF-8 output name"
 mkdir "$T/empty"
 rejects "rejects an empty directory"   "no .png or .jpg" $B/fake -i "$T/empty" -o "$T/e3"
 rejects "rejects an unknown extension" "must end in"     $B/fake -i tests/data/tiny0.png -o "$T/a.webp"

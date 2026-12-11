@@ -25,6 +25,9 @@
 #include <assert.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include <immintrin.h>
 
@@ -63,8 +66,7 @@ static Tensor tensor_make(int w, int h, int c) {
   t.is_padded = 0;
   size_t sz = (size_t)w * h * c * sizeof(float);
   size_t alloc_sz = (sz + 63) & ~63;
-  t.data = (float *)aligned_alloc(64, alloc_sz ? alloc_sz : 64);
-  assert(t.data != NULL);
+  t.data = (float *)xalloc64(alloc_sz);
   memset(t.data, 0, sz);
   return t;
 }
@@ -76,15 +78,14 @@ static Tensor tensor_make_padded(int w, int h, int c) {
   t.is_padded = 1;
   size_t sz = (size_t)c * (h + 2) * (w + 2) * sizeof(float);
   size_t alloc_sz = (sz + 63) & ~63;
-  t.data = (float *)aligned_alloc(64, alloc_sz ? alloc_sz : 64);
-  assert(t.data != NULL);
+  t.data = (float *)xalloc64(alloc_sz);
   memset(t.data, 0, sz);
   return t;
 }
 
 static void tensor_free(Tensor *t) {
   if (t->data && !t->is_alias) {
-    free(t->data);
+    free64(t->data);
     t->data = NULL;
   }
 }
@@ -542,9 +543,10 @@ static void copy_into_padded(const Tensor *src, Tensor *dst) {
 /* =====================  CACHE SIZES  ===================== */
 /*
  * The Winograd scheduling heuristics are expressed in terms of the cache
- * hierarchy, read once at startup: Linux sysfs first (it also says how many
- * CPUs share an L3, so the total L3 of multi-CCX parts is right), then glibc
- * sysconf, then defaults matching the Zen 2 part the heuristics were tuned on.
+ * hierarchy, read once at startup: Linux sysfs or Windows'
+ * GetLogicalProcessorInformationEx first (both also say how many CPUs share an
+ * L3, so the total L3 of multi-CCX parts is right), then glibc sysconf, then
+ * defaults matching the Zen 2 part the heuristics were tuned on.
  */
 typedef struct {
   size_t l2;         /* per core */
@@ -609,6 +611,23 @@ static void detect_caches(void) {
     }
   }
 #endif
+#ifdef _WIN32
+  DWORD len = 0;
+  GetLogicalProcessorInformationEx(RelationCache, NULL, &len);
+  uint8_t *info = len ? malloc(len) : NULL;
+  if (info && GetLogicalProcessorInformationEx(RelationCache, (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)info, &len)) {
+    for (DWORD off = 0; off < len;) {
+      SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e = (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(info + off);
+      const CACHE_RELATIONSHIP *c = &e->Cache;
+      if (c->Type != CacheInstruction) {
+        if (c->Level == 2 && !l2) l2 = c->CacheSize;
+        if (c->Level == 3 && !l3) l3 = c->CacheSize, l3_cpus = __builtin_popcountll(c->GroupMask.Mask);
+      }
+      off += e->Size;
+    }
+  }
+  free(info);
+#endif
 #ifdef _SC_LEVEL2_CACHE_SIZE
   if (!l2) { long v = sysconf(_SC_LEVEL2_CACHE_SIZE); if (v > 0) l2 = (size_t)v; }
 #endif
@@ -618,7 +637,7 @@ static void detect_caches(void) {
   if (l2) g_cache.l2 = l2;
   if (l3) {
     g_cache.l3_slice = l3;
-    long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    long ncpu = omp_get_num_procs();
     int slices = (l3_cpus > 0 && ncpu > l3_cpus) ? (int)(ncpu / l3_cpus) : 1;
     g_cache.l3_total = l3 * slices;
   } else if (l2) {
@@ -668,8 +687,7 @@ static void p8_alloc(P8 *t, int C, int H, int W) {
   t->PH = ((H + 11) / 12) * 12 + 2;   /* whole 4x4 or 6x6 Winograd tiles + border */
   t->PW = ((W + 11) / 12) * 12 + 2;
   size_t n = (size_t)C * t->PH * t->PW;
-  t->data = (float *)aligned_alloc(64, (n * sizeof(float) + 63) & ~(size_t)63);
-  assert(t->data);
+  t->data = (float *)xalloc64(n * sizeof(float));
   memset(t->data, 0, n * sizeof(float));
 }
 
@@ -1003,11 +1021,6 @@ static float fp16_to_f32(uint16_t h) {
   return (float)((s ? -1 : 1) * (1.0 + m / 1024.0) * ldexp(1.0, e - 127));
 }
 
-static void *alloc64(size_t bytes) {
-  void *p = aligned_alloc(64, (bytes + 63) & ~(size_t)63);
-  if (!p) die("out of memory (%zu bytes)", bytes);
-  return p;
-}
 
 static void die_model(const char *what, const char *path) {
   die("%s: %s (is this a RIFE v4.6 flownet.bin?)", path, what);
@@ -1020,21 +1033,21 @@ static float *read_weights(FILE *f, size_t n, const char *path) {
   size_t bytes = (n * sizeof(uint16_t) + 3) & ~(size_t)3;
   uint16_t *h = (uint16_t *)xmalloc(bytes);
   if (fread(h, 1, bytes, f) != bytes) die_model("truncated file", path);
-  float *w = (float *)alloc64(n * sizeof(float));
+  float *w = (float *)xalloc64(n * sizeof(float));
   for (size_t k = 0; k < n; k++) w[k] = fp16_to_f32(h[k]);
   free(h);
   return w;
 }
 
 static float *read_bias(FILE *f, size_t n, const char *path) {
-  float *b = (float *)alloc64(n * sizeof(float));
+  float *b = (float *)xalloc64(n * sizeof(float));
   if (fread(b, sizeof(float), n, f) != n) die_model("truncated file", path);
   return b;
 }
 
 /* Stride-2 conv weights: raw [OC][C][9] -> [OC/16][C][9][16] */
 static float *pack_s2(const float *raw, int OC, int C) {
-  float *w = (float *)alloc64((size_t)OC * C * 9 * sizeof(float));
+  float *w = (float *)xalloc64((size_t)OC * C * 9 * sizeof(float));
   for (int ob = 0; ob < OC / 16; ob++)
     for (int c = 0; c < C; c++)
       for (int k = 0; k < 9; k++)
@@ -1045,7 +1058,7 @@ static float *pack_s2(const float *raw, int OC, int C) {
 
 /* Deconv weights (K=4, 24 outputs): raw [24][C][4][4] -> [kh][kw][C][3][8] */
 static float *pack_deconv(const float *raw, int C) {
-  float *w = (float *)alloc64((size_t)16 * C * 24 * sizeof(float));
+  float *w = (float *)xalloc64((size_t)16 * C * 24 * sizeof(float));
   for (int kh = 0; kh < 4; kh++)
     for (int kw = 0; kw < 4; kw++)
       for (int c = 0; c < C; c++)
@@ -1062,15 +1075,15 @@ static IFBlock *ifblock_load(FILE *f, int cin, int c, const char *path) {
   B->cin = cin; B->c0 = c / 2; B->c = c;
   assert(B->c0 % 16 == 0 && B->c % 16 == 0);
   float *raw;
-  raw = read_weights(f, (size_t)B->c0 * cin * 9, path); B->w0a = pack_s2(raw, B->c0, cin); free(raw);
+  raw = read_weights(f, (size_t)B->c0 * cin * 9, path); B->w0a = pack_s2(raw, B->c0, cin); free64(raw);
   B->b0a = read_bias(f, B->c0, path);
-  raw = read_weights(f, (size_t)c * B->c0 * 9, path);   B->w0b = pack_s2(raw, c, B->c0); free(raw);
+  raw = read_weights(f, (size_t)c * B->c0 * 9, path);   B->w0b = pack_s2(raw, c, B->c0); free64(raw);
   B->b0b = read_bias(f, c, path);
   for (int i = 0; i < 8; i++) {
     B->res_w[i] = read_weights(f, (size_t)c * c * 9, path);
     B->res_b[i] = read_bias(f, c, path);
   }
-  raw = read_weights(f, (size_t)24 * c * 16, path);     B->dw = pack_deconv(raw, c); free(raw);
+  raw = read_weights(f, (size_t)24 * c * 16, path);     B->dw = pack_deconv(raw, c); free64(raw);
   B->db = read_bias(f, 24, path);
   return B;
 }
@@ -1102,7 +1115,7 @@ static void ifblock_prepare(IFBlock *B, int in_w, int in_h) {
   int m = B->m, K = B->K;
   for (int i = 0; i < 8; i++) {
     B->U[i] = wino_weights(B->res_w[i], C, C, m);
-    free(B->res_w[i]);
+    free64(B->res_w[i]);
     B->res_w[i] = NULL;
   }
   int T = ((H2 + m - 1) / m) * ((W2 + m - 1) / m), NG = (T + 5) / 6;
@@ -1135,22 +1148,21 @@ static void ifblock_prepare(IFBlock *B, int in_w, int in_h) {
   const char *env = getenv("RIFE_WINO_GLOBAL");
   if (env) B->global = atoi(env);
   if (B->global) {
-    B->gV = (float *)aligned_alloc(64, (v_bytes + 63) & ~(size_t)63);
-    B->gM = (float *)aligned_alloc(64, (v_bytes + 63) & ~(size_t)63);
+    B->gV = (float *)xalloc64(v_bytes);
+    B->gM = (float *)xalloc64(v_bytes);
     assert(B->gV && B->gM);
   }
 
   size_t need = (size_t)K * ((size_t)G * 6 * C + 16) + (size_t)K * G * 6 * C;   /* V (padded), M */
   if (need > g_wino_ws_per_thread) {
-    free(g_wino_ws);
+    free64(g_wino_ws);
     g_wino_ws_per_thread = need;
-    g_wino_ws = (float *)aligned_alloc(64, (need * nt * sizeof(float) + 63) & ~(size_t)63);
-    assert(g_wino_ws);
+    g_wino_ws = (float *)xalloc64(need * nt * sizeof(float));
   }
   size_t hwc_need = (size_t)B->x.C * B->x.H * B->x.W;   /* deconv input, channels-last */
   if (hwc_need > g_hwc_size) {
-    free(g_hwc);
-    g_hwc = (float *)alloc64(hwc_need * sizeof(float));
+    free64(g_hwc);
+    g_hwc = (float *)xalloc64(hwc_need * sizeof(float));
     g_hwc_size = hwc_need;
   }
   if (getenv("RIFE_VERBOSE"))
@@ -1486,11 +1498,11 @@ static Rife *cpu_create(int ih, int iw, const char *model_dir, int uhd) {
 }
 
 static void ifblock_free(IFBlock *B) {
-  free(B->w0a); free(B->b0a); free(B->w0b); free(B->b0b);
-  for (int i = 0; i < 8; i++) { free(B->res_w[i]); free(B->res_b[i]); free(B->U[i]); }
-  free(B->dw); free(B->db);
-  free(B->a.data); free(B->x.data); free(B->y.data);
-  free(B->gV); free(B->gM);
+  free64(B->w0a); free64(B->b0a); free64(B->w0b); free64(B->b0b);
+  for (int i = 0; i < 8; i++) { free64(B->res_w[i]); free64(B->res_b[i]); free64(B->U[i]); }
+  free64(B->dw); free64(B->db);
+  free64(B->a.data); free64(B->x.data); free64(B->y.data);
+  free64(B->gV); free64(B->gM);
   free(B);
 }
 
@@ -1502,8 +1514,8 @@ static void cpu_destroy(Rife *n) {
     if (b > 0) tensor_free(&n->mask[b]);
     ifblock_free(n->blk[b]);
   }
-  free(g_hwc);     g_hwc = NULL;     g_hwc_size = 0;                    /* workspaces shared by the blocks */
-  free(g_wino_ws); g_wino_ws = NULL; g_wino_ws_per_thread = 0;
+  free64(g_hwc);   g_hwc = NULL;     g_hwc_size = 0;                    /* workspaces shared by the blocks */
+  free64(g_wino_ws); g_wino_ws = NULL; g_wino_ws_per_thread = 0;
   free(n);
 }
 
