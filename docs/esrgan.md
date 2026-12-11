@@ -86,6 +86,10 @@ One image including setup, Ryzen 5 PRO 4650U (6 threads) and its Radeon iGPU:
 At 256x256, x4plus takes 2.8 s on the GPU; of the 2.1 s of GPU time, the Winograd GEMM is about half and its input and
 output transforms about a fifth each.
 
+A directory runs as fast as its GPU work: 20 photo-like 320x180 frames to 1280x720 take 1.82 s for 1.62 s of GPU time.
+Writing overlaps the GPU, and PNG output uses our own encoder (`src/common/png.c`), 7x faster than stb's; with stb,
+the writers' CPU load slowed the iGPU by 13% and the run took 2.10 s.
+
 Against realesrgan-ncnn-vulkan 20220424 (fp16, Vulkan via RADV) on the same iGPU, both at their defaults, wall time:
 
 | model | input | GL | ncnn |

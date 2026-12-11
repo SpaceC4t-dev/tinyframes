@@ -11,7 +11,7 @@ INC    := -Isrc/common -isystem third_party   # stb: system headers, so lint che
 # only the cpu.c files are built for AVX2; they check the CPU at run time
 CPU    := -march=x86-64-v3 -fopenmp
 HDRS   := $(wildcard src/*/*.h third_party/*.h)
-COMMON := $(B)/common/common.o $(B)/common/glctx.o
+COMMON := $(B)/common/common.o $(B)/common/glctx.o $(B)/common/png.o
 RIFE   := $(B)/rife/main.o $(B)/rife/gl.o $(B)/rife/cpu.o
 ESRGAN := $(B)/esrgan/main.o $(B)/esrgan/model.o $(B)/esrgan/gl.o $(B)/esrgan/cpu.o
 
@@ -70,10 +70,15 @@ $(B)/%/shaders.h: src/%/shaders/* src/common/shaders/* src/common/embed.sh | $(B
 # --- tests ---
 
 # each command line against a fake backend: file handling and error paths, no model and no GPU
-$(B)/rife/fake$(EXE): src/rife/main.c src/common/common.c tests/rife/fake.c $(HDRS) | $(B)/rife
-	$(CC) $(CFLAGS) -pthread $(INC) -Isrc/rife src/rife/main.c src/common/common.c tests/rife/fake.c -o $@ $(LIBS)
-$(B)/esrgan/fake$(EXE): src/esrgan/main.c src/common/common.c tests/esrgan/fake.c $(HDRS) | $(B)/esrgan
-	$(CC) $(CFLAGS) -pthread $(INC) -Isrc/esrgan src/esrgan/main.c src/common/common.c tests/esrgan/fake.c -o $@ $(LIBS)
+FAKE_COMMON := src/common/common.c src/common/png.c
+$(B)/rife/fake$(EXE): src/rife/main.c $(FAKE_COMMON) tests/rife/fake.c $(HDRS) | $(B)/rife
+	$(CC) $(CFLAGS) -pthread $(INC) -Isrc/rife src/rife/main.c $(FAKE_COMMON) tests/rife/fake.c -o $@ $(LIBS)
+$(B)/esrgan/fake$(EXE): src/esrgan/main.c $(FAKE_COMMON) tests/esrgan/fake.c $(HDRS) | $(B)/esrgan
+	$(CC) $(CFLAGS) -pthread $(INC) -Isrc/esrgan src/esrgan/main.c $(FAKE_COMMON) tests/esrgan/fake.c -o $@ $(LIBS)
+
+# PNG encoder round trips through stb_image
+$(B)/test_png$(EXE): tests/test_png.c src/common/png.c $(HDRS) | $(B)/common
+	$(CC) $(CFLAGS) $(INC) tests/test_png.c src/common/png.c -o $@ $(LIBS)
 
 $(B)/rife/test_kernels$(EXE): tests/rife/test_kernels.c src/rife/cpu.c $(HDRS) | $(B)/rife
 	$(CC) $(CFLAGS) $(CPU) -pthread $(INC) -Isrc/rife $< -o $@ $(LIBS)
@@ -83,7 +88,9 @@ $(B)/pngdiff$(EXE): tests/pngdiff.c $(HDRS) | $(B)/common
 	$(CC) -O2 $(INC) $< -o $@ $(LIBS)
 
 # kernel unit tests (no model needed), then end-to-end tests (need ./fetch_models.sh; GPU tests skip without GL 4.3)
-test: test-rife test-esrgan
+test: test-png test-rife test-esrgan
+test-png: $(B)/test_png$(EXE)
+	$(B)/test_png
 test-rife: $(OUT)/tinyrife$(EXE) $(B)/rife/fake$(EXE) $(B)/rife/test_kernels$(EXE) $(B)/pngdiff$(EXE)
 	$(B)/rife/test_kernels
 	BUILD=$(B)/rife PNGDIFF=$(B)/pngdiff BIN=$(OUT)/tinyrife tests/rife/run.sh
@@ -96,7 +103,7 @@ sanitize:
 
 # warnings as errors (no conversion warnings: too noisy for numeric code)
 lint: $(B)/rife/shaders.h $(B)/esrgan/shaders.h
-	$(CC) $(WARN) -Werror -pthread $(INC) -fsyntax-only src/common/*.c tests/pngdiff.c
+	$(CC) $(WARN) -Werror -pthread $(INC) -fsyntax-only src/common/*.c tests/pngdiff.c tests/test_png.c
 	$(CC) $(WARN) -Werror $(CPU) -pthread $(INC) -Isrc/rife -I$(B)/rife -fsyntax-only src/rife/*.c tests/rife/*.c
 	$(CC) $(WARN) -Werror $(CPU) -pthread $(INC) -Isrc/esrgan -I$(B)/esrgan -fsyntax-only src/esrgan/*.c tests/esrgan/*.c
 
@@ -128,4 +135,4 @@ $(B)/common $(B)/rife $(B)/esrgan:
 clean:
 	rm -rf build dist tinyrife tinyesrgan tinyrife.exe tinyesrgan.exe
 
-.PHONY: all test test-rife test-esrgan sanitize lint clean dist
+.PHONY: all test test-png test-rife test-esrgan sanitize lint clean dist

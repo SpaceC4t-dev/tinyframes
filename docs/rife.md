@@ -95,6 +95,11 @@ GL time per frame, AMD Renoir iGPU (Radeon Vega, Mesa 26.2):
 | 1280x720 | **91.2 ms** | 184.1 ms |
 | 1920x1080 | **208.4 ms** | 462.1 ms |
 
+In directory mode, loading, the GPU and writing overlap (a loader thread, the GPU on the main thread, `-j` writer
+threads), so the run takes about as long as its GPU work: 40 photo-like 720p frames to 80 in 3.85 s, against 3.65 s of
+interpolation. PNG output uses our own encoder (`src/common/png.c`), 7x faster than stb's and 15% smaller: with stb, the
+writers' CPU load slowed the iGPU it shares memory and power with by 10%, and the run took 4.35 s.
+
 UHD mode (`-u`) is Practical-RIFE's `scale = 0.5`: every IFBlock runs at half its usual resolution (scales 16, 8, 4, 2,
 frames padded to a multiple of 64) and only the final warp is at full resolution. Both backends match the PyTorch
 reference with `scale=0.5` within 1 uint8 level. Its output differs from normal mode (it is a different, coarser flow

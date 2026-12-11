@@ -17,6 +17,7 @@
 #include "stb_image.h"
 #include "stb_image_write.h"
 #include "common.h"
+#include "png.h"
 #ifdef _WIN32
 #include <shellapi.h>   /* CommandLineToArgvW; after windows.h, from common.h */
 #include <direct.h>     /* _wmkdir */
@@ -377,7 +378,16 @@ uint8_t *load_rgb_alpha(const char *path, int *w, int *h, uint8_t **alpha) {
 static int save_pixels(const char *path, const uint8_t *px, int w, int h, int channels) {
   const char *ext = path_ext(path);
   if (ext && !strcmp(ext, "jpg")) return stbi_write_jpg(path, w, h, channels, px, 95);
-  return stbi_write_png(path, w, h, channels, px, w * channels);
+  /* PNG: our encoder, 7x faster than stb's and smaller; encoding runs beside the GPU and, on an APU, competes with it
+   * for memory bandwidth and power */
+  size_t len;
+  uint8_t *png = png_encode(px, w, h, channels, (size_t)w * channels, &len);
+  if (!png) return 0;
+  FILE *f = fopen(path, "wb");
+  int ok = f && fwrite(png, 1, len, f) == len;
+  if (f && fclose(f) != 0) ok = 0;
+  free(png);
+  return ok;
 }
 
 /* ------------------------------------------------------------------ saver */
@@ -448,7 +458,6 @@ static void *saver_main(void *p) {
 }
 
 void saver_start(Saver *s, int threads) {
-  stbi_write_png_compression_level = 5;   /* stb's fastest: encoding can take as long as the model */
   s->n = threads;
   s->threads = xmalloc_c((size_t)threads * sizeof(pthread_t));
   q_init(&s->q, 2 * threads + 2);

@@ -37,8 +37,8 @@ JPEG EXIF orientation is applied on reading, so photos come out upright (the out
 ## Layout
 
 ```
-src/common/     headless GL context (EGL, WGL), queue, paths, images, shader embedding, Winograd kernels and shaders,
-                Windows manifest
+src/common/     headless GL context (EGL, WGL), queue, paths, images, fast PNG encoder, shader embedding, Winograd
+                kernels and shaders, Windows manifest
 src/rife/       command line, GL and CPU backends, shaders
 src/esrgan/     command line, GL and CPU backends, shaders
 tests/          per-program tests and golden images; shared test images
