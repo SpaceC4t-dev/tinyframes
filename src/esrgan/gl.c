@@ -11,11 +11,12 @@
 #include "shaders.h"
 
 #define MAX_LAYERS 400
-#define MAX_STEPS 400
+#define MAX_STEPS 2048
 #define MAX_BUFS 16
 #define FLUSH_FLOPS 100e9   /* submit roughly every 0.1 s of GPU work on a 1 TFLOP/s iGPU */
 
 enum { PX = 1, OT = 4, LX = 16, LY = 4 };   /* conv tiling: pixels per thread, out-channel groups per workgroup, local size */
+enum { WINO_LX = 64, WINO_PT = 1, WINO_OT = 16 };
 
 typedef struct { GLuint wt, bias, slope; } Layer;
 
@@ -43,17 +44,49 @@ struct Esrgan {
 
 /* ------------------------------------------------------------------ weights */
 
-/* Upload one convolution, packed as wt[oc4][ic4][tap] = mat4 with column i = input channel and row j = output channel
- * (std430: column major). */
-static void upload(Esrgan *e, const Weights *s) {
+/* Upload one convolution, packed as wt[oc4][ic4][tap] (direct) or wt[36][oc4][ic4] (Winograd F(4x4, 3x3)) of mat4
+ * with column i = input channel and row j = output channel (std430: column major). */
+static void upload(Esrgan *e, const Weights *s, int wino) {
   int oc4 = cdiv(s->outc, 4), ic4 = cdiv(s->inc, 4);
-  size_t wn = (size_t)oc4 * ic4 * 9 * 16;
-  float *wt = xmalloc_c(wn * sizeof(float));
-  memset(wt, 0, wn * sizeof(float));
-  for (int o = 0; o < s->outc; o++)
-    for (int i = 0; i < s->inc; i++)
-      for (int tap = 0; tap < 9; tap++)
-        wt[((((size_t)(o / 4) * ic4 + i / 4) * 9 + tap) * 4 + i % 4) * 4 + o % 4] = s->w[((size_t)o * s->inc + i) * 9 + tap];
+  float *wt;
+  size_t wn;
+  if (wino) {
+    static const double G4[6][3] = {
+      { 1.0 / 4,  0,         0       },
+      {-1.0 / 6, -1.0 / 6,  -1.0 / 6 },
+      {-1.0 / 6,  1.0 / 6,  -1.0 / 6 },
+      { 1.0 / 24, 1.0 / 12,  1.0 / 6 },
+      { 1.0 / 24, -1.0 / 12, 1.0 / 6 },
+      { 0,        0,         1       },
+    };
+    wn = (size_t)36 * oc4 * ic4 * 16;
+    wt = xmalloc_c(wn * sizeof(float));
+    memset(wt, 0, wn * sizeof(float));
+    for (int o = 0; o < s->outc; o++) {
+      for (int i = 0; i < s->inc; i++) {
+        const float *g = s->w + ((size_t)o * s->inc + i) * 9;
+        double t[6][3];
+        for (int r = 0; r < 6; r++)
+          for (int c = 0; c < 3; c++)
+            t[r][c] = G4[r][0] * g[0 * 3 + c] + G4[r][1] * g[1 * 3 + c] + G4[r][2] * g[2 * 3 + c];
+        for (int r = 0; r < 6; r++) {
+          for (int c = 0; c < 6; c++) {
+            double u = t[r][0] * G4[c][0] + t[r][1] * G4[c][1] + t[r][2] * G4[c][2];
+            int k = r * 6 + c;
+            wt[((((size_t)k * oc4 + o / 4) * ic4 + i / 4) * 4 + i % 4) * 4 + o % 4] = (float)u;
+          }
+        }
+      }
+    }
+  } else {
+    wn = (size_t)oc4 * ic4 * 9 * 16;
+    wt = xmalloc_c(wn * sizeof(float));
+    memset(wt, 0, wn * sizeof(float));
+    for (int o = 0; o < s->outc; o++)
+      for (int i = 0; i < s->inc; i++)
+        for (int tap = 0; tap < 9; tap++)
+          wt[((((size_t)(o / 4) * ic4 + i / 4) * 9 + tap) * 4 + i % 4) * 4 + o % 4] = s->w[((size_t)o * s->inc + i) * 9 + tap];
+  }
   float *bias = xmalloc_c((size_t)oc4 * 4 * sizeof(float));
   memset(bias, 0, (size_t)oc4 * 4 * sizeof(float));
   memcpy(bias, s->bias, (size_t)s->outc * sizeof(float));
@@ -79,6 +112,17 @@ typedef struct {
 
 #define CONV(...) ((Conv){__VA_ARGS__})
 
+static Step *add_step(Esrgan *e, GLuint prog, int gx, int gy, int gz, double flops) {
+  if (e->nsteps >= MAX_STEPS) die("too many steps");
+  Step *s = &e->steps[e->nsteps++];
+  memset(s, 0, sizeof *s);
+  s->prog = prog;
+  s->groups[0] = (GLuint)gx, s->groups[1] = (GLuint)gy, s->groups[2] = (GLuint)gz;
+  e->flops += flops;
+  if (e->flops >= FLUSH_FLOPS) s->flush = 1, e->flops = 0;
+  return s;
+}
+
 static void add_conv(Esrgan *e, const Layer *l, Conv c) {
   int ot = c.ot;
   if (!ot)
@@ -90,17 +134,47 @@ static void add_conv(Esrgan *e, const Layer *l, Conv c) {
       "#define PX %d\n#define OT %d\n#define LX %d\n#define LY %d\n",
       c.ic4, c.ico, c.h, c.w, c.up2 ? 2 : 1, c.oco, act, c.as != 0 ? (double)c.as : 1.0, c.r1 != 0,
       c.r1s != 0 ? (double)c.r1s : 1.0, c.r2 != 0, c.outmode, PX, ot, LX, LY);
-  if (e->nsteps >= MAX_STEPS) die("too many steps");
-  Step *s = &e->steps[e->nsteps++];
-  memset(s, 0, sizeof *s);
-  s->prog = prog;
+  Step *s = add_step(e, prog, cdiv(cdiv(c.w, PX), LX), cdiv(c.h, LY), c.oc4 / ot,
+                     2.0 * 9 * 16 * c.ic4 * c.oc4 * c.h * c.w);
   s->buf[0] = c.in, s->buf[1] = l->wt, s->buf[2] = l->bias, s->buf[3] = c.out;
   s->buf[4] = c.r1, s->buf[5] = c.r2, s->buf[6] = l->slope;
   if (c.outmode == 2) s->buf[7] = e->img;
   s->is_output = c.outmode != 0;
-  s->groups[0] = cdiv(cdiv(c.w, PX), LX), s->groups[1] = cdiv(c.h, LY), s->groups[2] = c.oc4 / ot;
-  e->flops += 2.0 * 9 * 16 * c.ic4 * c.oc4 * c.h * c.w;
-  if (e->flops >= FLUSH_FLOPS) s->flush = 1, e->flops = 0;
+}
+
+static void add_wino_in(Esrgan *e, GLuint in, GLuint vbuf, int h, int w, int ico, int ic4, int vo, int vs) {
+  int ntx = cdiv(w, 4), ntiles = ntx * cdiv(h, 4);
+  GLuint prog = gl_program(SRC_WINO_IN,
+      "#define HI %d\n#define WI %d\n#define ICO %d\n#define VO %d\n#define VS %d\n"
+      "#define NTX %d\n#define NTILES %d\n#define LX %d\n",
+      h, w, ico, vo, vs, ntx, ntiles, WINO_LX);
+  Step *s = add_step(e, prog, cdiv(ntiles, 32), ic4, 1, 0.0);
+  s->buf[0] = in, s->buf[3] = vbuf;
+}
+
+static void add_wino_conv(Esrgan *e, const Layer *l, GLuint vbuf, GLuint mbuf, int vs, Conv c) {
+  int ntx = cdiv(c.w, 4), ntiles = ntx * cdiv(c.h, 4);
+  int ot = WINO_OT;
+  while (c.oc4 % ot) ot /= 2;
+  int pt = ot <= 8 ? 2 : WINO_PT;
+  GLuint gprog = gl_program(SRC_WINO_GEMM,
+      "#define IC4 %d\n#define OC4 %d\n#define VS %d\n#define NTILES %d\n"
+      "#define PT %d\n#define OT %d\n#define LX %d\n",
+      c.ic4, c.oc4, vs, ntiles, pt, ot, WINO_LX);
+  Step *gs = add_step(e, gprog, cdiv(ntiles, WINO_LX * pt), 1, 36 * (c.oc4 / ot),
+                      2.0 * 36 * 16 * c.ic4 * c.oc4 * ntiles);
+  gs->buf[0] = vbuf, gs->buf[1] = l->wt, gs->buf[3] = mbuf;
+
+  int act = l->slope ? 2 : !c.linear;
+  GLuint oprog = gl_program(SRC_WINO_OUT,
+      "#define HI %d\n#define WI %d\n#define OC4 %d\n#define OCO %d\n#define NTX %d\n#define NTILES %d\n"
+      "#define LX %d\n#define ACT %d\n#define AS %.9e\n#define R1 %d\n#define R1O 0\n#define R1S %.9e\n"
+      "#define R2 %d\n#define R2O 0\n",
+      c.h, c.w, c.oc4, c.oco, ntx, ntiles, WINO_LX, act, c.as != 0 ? (double)c.as : 1.0,
+      c.r1 != 0, c.r1s != 0 ? (double)c.r1s : 1.0, c.r2 != 0);
+  Step *os = add_step(e, oprog, cdiv(ntiles, 32), c.oc4, 1, 0.0);
+  os->buf[0] = mbuf, os->buf[2] = l->bias, os->buf[3] = c.out;
+  os->buf[4] = c.r1, os->buf[5] = c.r2, os->buf[6] = l->slope;
 }
 
 static GLuint act_buffer(Esrgan *e, size_t bytes) {
@@ -111,8 +185,11 @@ static GLuint act_buffer(Esrgan *e, size_t bytes) {
 static void build_rrdb(Esrgan *e) {
   int h = e->nh, w = e->nw;
   size_t n = (size_t)h * w * 16;   /* one vec4 plane */
+  size_t ntiles = (size_t)cdiv(w, 4) * cdiv(h, 4);
   GLuint F = act_buffer(e, 16 * n), T = act_buffer(e, 16 * n), x, y, z;
   x = act_buffer(e, 48 * n), y = act_buffer(e, 48 * n), z = act_buffer(e, 48 * n);
+  GLuint V = act_buffer(e, (size_t)36 * 48 * ntiles * 16);
+  GLuint M = act_buffer(e, (size_t)36 * 16 * ntiles * 16);
   const Layer *l = e->layers;
   add_conv(e, l, CONV(.in = e->img, .out = F, .h = h, .w = w, .ic4 = 1, .oc4 = 16, .linear = 1));
   add_conv(e, l, CONV(.in = e->img, .out = x, .h = h, .w = w, .ic4 = 1, .oc4 = 16, .linear = 1));
@@ -122,17 +199,25 @@ static void build_rrdb(Esrgan *e) {
     GLuint io[3][2] = {{x, y}, {y, z}, {z, y}};
     for (int k = 0; k < 3; k++) {
       GLuint src = io[k][0], dst = io[k][1];
-      for (int c = 0; c < 4; c++)
-        add_conv(e, l++, CONV(.in = src, .out = src, .h = h, .w = w, .ic4 = 16 + 8 * c, .oc4 = 8, .oco = 16 + 8 * c));
+      add_wino_in(e, src, V, h, w, 0, 16, 0, 48);
+      for (int c = 0; c < 4; c++) {
+        if (c > 0) add_wino_in(e, src, V, h, w, 16 + 8 * (c - 1), 8, 16 + 8 * (c - 1), 48);
+        add_wino_conv(e, l++, V, M, 48,
+                      CONV(.out = src, .h = h, .w = w, .ic4 = 16 + 8 * c, .oc4 = 8, .oco = 16 + 8 * c));
+      }
+      add_wino_in(e, src, V, h, w, 40, 8, 40, 48);
       if (k < 2)
-        add_conv(e, l++, CONV(.in = src, .out = dst, .h = h, .w = w, .ic4 = 48, .oc4 = 16, .linear = 1, .as = 0.2f, .r1 = src));
+        add_wino_conv(e, l++, V, M, 48,
+                      CONV(.out = dst, .h = h, .w = w, .ic4 = 48, .oc4 = 16, .linear = 1, .as = 0.2f, .r1 = src));
       else
-        add_conv(e, l++, CONV(.in = src, .out = dst, .h = h, .w = w, .ic4 = 48, .oc4 = 16, .linear = 1, .as = 0.04f, .r1 = src,
-                              .r1s = 0.2f, .r2 = x));
+        add_wino_conv(e, l++, V, M, 48,
+                      CONV(.out = dst, .h = h, .w = w, .ic4 = 48, .oc4 = 16, .linear = 1, .as = 0.04f, .r1 = src,
+                           .r1s = 0.2f, .r2 = x));
     }
     GLuint t = x; x = y; y = t;
   }
-  add_conv(e, l++, CONV(.in = x, .out = T, .h = h, .w = w, .ic4 = 16, .oc4 = 16, .linear = 1, .r1 = F));
+  add_wino_in(e, x, V, h, w, 0, 16, 0, 48);
+  add_wino_conv(e, l++, V, M, 48, CONV(.out = T, .h = h, .w = w, .ic4 = 16, .oc4 = 16, .linear = 1, .r1 = F));
   GLuint U2 = act_buffer(e, 4 * 16 * n), U4a = act_buffer(e, 16 * 16 * n), U4b = act_buffer(e, 16 * 16 * n);
   add_conv(e, l++, CONV(.in = T, .out = U2, .h = 2 * h, .w = 2 * w, .ic4 = 16, .oc4 = 16, .up2 = 1));
   add_conv(e, l++, CONV(.in = U2, .out = U4a, .h = 4 * h, .w = 4 * w, .ic4 = 16, .oc4 = 16, .up2 = 1));
@@ -179,7 +264,10 @@ static Esrgan *create(const char *model_dir, const char *name, int tile) {
   Esrgan *e = xmalloc_c(sizeof *e);
   memset(e, 0, sizeof *e);
   model_load(&e->m, model_dir, name, tile);
-  for (int i = 0; i < e->m.n; i++) upload(e, &e->m.layers[i]);
+  for (int i = 0; i < e->m.n; i++) {
+    int wino = e->m.blocks && i >= 1 && i <= 15 * e->m.blocks + 1;
+    upload(e, &e->m.layers[i], wino);
+  }
   model_free(&e->m);
   return e;
 }

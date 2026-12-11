@@ -1,0 +1,39 @@
+// Winograd F(4x4, 3x3) batched GEMM: M[k][oc4][tile] = sum_ic4 U[k][oc4][ic4] * V[k][ic4][tile] for k in 0..35.
+layout(local_size_x = LX, local_size_y = 1, local_size_z = 1) in;
+layout(std430, binding = 0) readonly buffer Vin  { vec4 vin[]; };
+layout(std430, binding = 1) readonly buffer Wt   { mat4 wt[]; };
+layout(std430, binding = 3) writeonly buffer Mout { vec4 mout[]; };
+
+void main() {
+  int t0 = int(gl_WorkGroupID.x) * (LX * PT) + int(gl_LocalInvocationID.x);
+  if (t0 >= NTILES) return;
+  int ocg = OC4 / OT;
+  int z = int(gl_WorkGroupID.z);
+  int k = z / ocg;
+  int og0 = (z % ocg) * OT;
+
+  vec4 acc[OT][PT];
+  for (int o = 0; o < OT; o++)
+    for (int p = 0; p < PT; p++)
+      acc[o][p] = vec4(0.0);
+
+  int vbase = k * VS * NTILES + t0;
+  int ubase = (k * OC4 + og0) * IC4;
+  for (int ic = 0; ic < IC4; ic++) {
+    vec4 v[PT];
+    int voff = vbase + ic * NTILES;
+    for (int p = 0; p < PT; p++)
+      v[p] = (t0 + p * LX < NTILES) ? vin[voff + p * LX] : vec4(0.0);
+    for (int o = 0; o < OT; o++) {
+      mat4 w = wt[ubase + o * IC4 + ic];
+      for (int p = 0; p < PT; p++)
+        acc[o][p] += w * v[p];
+    }
+  }
+
+  int mbase = (k * OC4 + og0) * NTILES + t0;
+  for (int o = 0; o < OT; o++)
+    for (int p = 0; p < PT; p++)
+      if (t0 + p * LX < NTILES)
+        mout[mbase + o * NTILES + p * LX] = acc[o][p];
+}
