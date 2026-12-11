@@ -25,7 +25,8 @@ same() { cmp -s "$1" "$2"; }
 check() { d=$1; shift; if "$@" >"$T/log" 2>&1; then ok "$d"; else bad "$d" "$(tail -1 "$T/log")"; fi; }
 rejects() { # description, expected message, command...
   d=$1; want=$2; shift 2
-  if $TO "$@" >"$T/log" 2>&1; then bad "$d" "exited 0"; elif grep -q -- "$want" "$T/log"; then ok "$d"; else bad "$d" "$(tail -1 "$T/log")"; fi
+  $TO "$@" >"$T/log" 2>&1; rc=$?
+  if [ $rc -eq 0 ]; then bad "$d" "exited 0"; elif grep -q -- "$want" "$T/log"; then ok "$d"; else bad "$d" "exit $rc: $(grep -v '^$' "$T/log" | tail -1)"; fi
 }
 count() { ls "$1" | wc -l; }
 
