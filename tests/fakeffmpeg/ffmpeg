@@ -1,8 +1,0 @@
-#!/bin/sh
-# Stand-in for ffmpeg in the tests. Decoding (-i FILE ... -): copies the raw frames to stdout. Encoding (-i - ... FILE):
-# stores stdin as the "video" file. The command line is logged to $FAKE_LOG.
-echo "$*" >> "${FAKE_LOG:-/dev/null}"
-in=; prev=
-for a; do [ "$prev" = -i ] && [ -z "$in" ] && in=$a; prev=$a; done
-for last; do :; done
-if [ "$in" = - ]; then cat > "$last"; else cat "$in"; fi

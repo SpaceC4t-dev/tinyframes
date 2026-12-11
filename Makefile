@@ -83,6 +83,13 @@ $(B)/test_png$(EXE): tests/test_png.c src/common/png.c $(HDRS) | $(B)/common
 $(B)/rife/test_kernels$(EXE): tests/rife/test_kernels.c src/rife/cpu.c $(HDRS) | $(B)/rife
 	$(CC) $(CFLAGS) $(CPU) -pthread $(INC) -Isrc/rife $< -o $@ $(LIBS)
 
+# stand-ins for ffmpeg and ffprobe: the video tests put them first on PATH
+$(B)/fakeffmpeg/ffmpeg$(EXE): tests/fakeffmpeg/fake.c | $(B)/fakeffmpeg
+	$(CC) -O2 $< -o $@
+$(B)/fakeffmpeg/ffprobe$(EXE): tests/fakeffmpeg/fake.c | $(B)/fakeffmpeg
+	$(CC) -O2 -DPROBE $< -o $@
+FAKEFF := $(B)/fakeffmpeg/ffmpeg$(EXE) $(B)/fakeffmpeg/ffprobe$(EXE)
+
 # the checker is not under test itself
 $(B)/pngdiff$(EXE): tests/pngdiff.c $(HDRS) | $(B)/common
 	$(CC) -O2 $(INC) $< -o $@ $(LIBS)
@@ -91,11 +98,11 @@ $(B)/pngdiff$(EXE): tests/pngdiff.c $(HDRS) | $(B)/common
 test: test-png test-rife test-esrgan
 test-png: $(B)/test_png$(EXE)
 	$(B)/test_png
-test-rife: $(OUT)/tinyrife$(EXE) $(B)/rife/fake$(EXE) $(B)/rife/test_kernels$(EXE) $(B)/pngdiff$(EXE)
+test-rife: $(OUT)/tinyrife$(EXE) $(B)/rife/fake$(EXE) $(B)/rife/test_kernels$(EXE) $(B)/pngdiff$(EXE) $(FAKEFF)
 	$(B)/rife/test_kernels
-	BUILD=$(B)/rife PNGDIFF=$(B)/pngdiff BIN=$(OUT)/tinyrife tests/rife/run.sh
-test-esrgan: $(OUT)/tinyesrgan$(EXE) $(B)/esrgan/fake$(EXE) $(B)/pngdiff$(EXE)
-	BUILD=$(B)/esrgan PNGDIFF=$(B)/pngdiff BIN=$(OUT)/tinyesrgan tests/esrgan/run.sh
+	BUILD=$(B)/rife FAKEFF=$(B)/fakeffmpeg PNGDIFF=$(B)/pngdiff BIN=$(OUT)/tinyrife tests/rife/run.sh
+test-esrgan: $(OUT)/tinyesrgan$(EXE) $(B)/esrgan/fake$(EXE) $(B)/pngdiff$(EXE) $(FAKEFF)
+	BUILD=$(B)/esrgan FAKEFF=$(B)/fakeffmpeg PNGDIFF=$(B)/pngdiff BIN=$(OUT)/tinyesrgan tests/esrgan/run.sh
 
 # the whole test suite again under AddressSanitizer + UBSan
 sanitize:
@@ -106,6 +113,7 @@ lint: $(B)/rife/shaders.h $(B)/esrgan/shaders.h
 	$(CC) $(WARN) -Werror -pthread $(INC) -fsyntax-only src/common/*.c tests/pngdiff.c tests/test_png.c
 	$(CC) $(WARN) -Werror $(CPU) -pthread $(INC) -Isrc/rife -I$(B)/rife -fsyntax-only src/rife/*.c tests/rife/*.c
 	$(CC) $(WARN) -Werror $(CPU) -pthread $(INC) -Isrc/esrgan -I$(B)/esrgan -fsyntax-only src/esrgan/*.c tests/esrgan/*.c
+	$(CC) $(WARN) -Werror -fsyntax-only tests/fakeffmpeg/fake.c
 
 # --- release archive: dist/tinyframes-VERSION-linux-x64.tar.gz or -windows-x64.zip, programs and models ---
 
@@ -129,7 +137,7 @@ dist: all
 	cd $(B) && $(if $(EXE),zip -qr9 $(CURDIR)/dist/$(PKG).zip,tar -czf $(CURDIR)/dist/$(PKG).tar.gz) $(PKG)
 	@ls -l dist/$(PKG).*
 
-$(B)/common $(B)/rife $(B)/esrgan:
+$(B)/common $(B)/rife $(B)/esrgan $(B)/fakeffmpeg:
 	mkdir -p $@
 
 clean:

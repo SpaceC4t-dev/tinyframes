@@ -67,7 +67,7 @@ jobs:
       - run: make lint CC=x86_64-w64-mingw32-gcc
       - run: >-
           make -j"$(nproc)" CC=x86_64-w64-mingw32-gcc dist build/rife/fake.exe build/esrgan/fake.exe
-          build/rife/test_kernels.exe build/pngdiff.exe
+          build/rife/test_kernels.exe build/pngdiff.exe build/fakeffmpeg/ffmpeg.exe build/fakeffmpeg/ffprobe.exe
       - uses: actions/upload-artifact@v7
         with:
           name: windows-x64
@@ -80,6 +80,8 @@ jobs:
             build/esrgan/fake.exe
             build/rife/test_kernels.exe
             build/pngdiff.exe
+            build/fakeffmpeg/ffmpeg.exe
+            build/fakeffmpeg/ffprobe.exe
 
   # The Windows programs on Windows: the archive as shipped (its models included), and the test suite from Git Bash.
   # The runner has no OpenGL 4.3 GPU, so the GPU cases are skipped.

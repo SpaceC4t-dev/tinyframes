@@ -77,11 +77,13 @@ check "-x -z are accepted" $B/fake -x -z -0 tests/data/tiny0.png -1 tests/data/t
 
 # ---- video through ffmpeg: tests/fakeffmpeg stands in for ffmpeg and ffprobe, a "video" is raw RGB frames ----
 W=$(od -An -tu1 -j19 -N1 tests/data/tiny0.png | tr -d ' '); H=$(od -An -tu1 -j23 -N1 tests/data/tiny0.png | tr -d ' ')
-LOG="$T/ff.log"; : >"$LOG"
-FF="env PATH=$PWD/tests/fakeffmpeg:$PATH FAKE_W=$W FAKE_H=$H FAKE_LOG=$LOG"
+FAKEFF=${FAKEFF:-build/fakeffmpeg}
+LOG="$(cd "$T" && { pwd -W 2>/dev/null || pwd; })/ff.log"; : >"$LOG"   # a path the fakes can open on Windows too
+FF="env FAKE_W=$W FAKE_H=$H FAKE_LOG=$LOG"
+OLDPATH=$PATH; PATH="$PWD/$FAKEFF:$PATH"   # the fakes first; put back below
 check "dir to video" $TO $FF $B/fake -i "$S" -o "$T/out.mp4"
 [ "$(wc -c <"$T/out.mp4")" = $((6 * W * H * 3)) ] && ok "dir to video: 3 -> 6 frames" || bad "dir to video: size" "$(wc -c <"$T/out.mp4")"
-grep -q -- "-s ${W}x${H} -framerate 48.00000 -i - .* $T/out.mp4\$" "$LOG" && ok "dir to video: size and frame rate go to ffmpeg" \
+grep -q -- "-s ${W}x${H} -framerate 48.00000 -i - .* [^ ]*out.mp4\$" "$LOG" && ok "dir to video: size and frame rate go to ffmpeg" \
   || bad "dir to video: ffmpeg command" "$(tail -1 "$LOG")"
 check "video to dir" $TO $FF $B/fake -i "$T/out.mp4" -o "$T/vd"
 [ "$(count "$T/vd")" = 12 ] && ok "video to dir: 6 -> 12 frames" || bad "video to dir: count" "$(count "$T/vd")"
@@ -101,6 +103,7 @@ rejects "video: ffmpeg missing" "cannot run ffprobe" env PATH=/nonexistent $B/fa
 rejects "video: not found" "cannot read the video" $FF $B/fake -i "$T/none.mp4" -o "$T/vd3"
 rejects "video: ends early" "ended after 6 of 9 frames" env FAKE_NB=9 $FF $B/fake -i "$T/out.mp4" -o "$T/vd4"
 rejects "video: same input and output" "same file" $FF $B/fake -i "$T/out.mp4" -o "$T/out.mp4"
+PATH=$OLDPATH
 check "-h exits 0" $BIN -h
 $BIN -V >"$T/ver" 2>&1 && grep -q "^tinyrife ." "$T/ver" && ok "-V prints the version" || bad "-V prints the version" "$(cat "$T/ver")"
 # the usage in docs/rife.md is the -h output

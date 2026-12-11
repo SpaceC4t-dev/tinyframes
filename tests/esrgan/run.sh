@@ -54,12 +54,14 @@ check "directory -f jpg" $B/fake -f jpg -i "$S" -o "$T/outj"
 
 # ---- video through ffmpeg: tests/fakeffmpeg stands in for ffmpeg and ffprobe, a "video" is raw RGB frames ----
 W=$(od -An -tu1 -j19 -N1 tests/data/tiny0.png | tr -d ' '); H=$(od -An -tu1 -j23 -N1 tests/data/tiny0.png | tr -d ' ')
-LOG="$T/ff.log"; : >"$LOG"
-FF="env PATH=$PWD/tests/fakeffmpeg:$PATH FAKE_W=$((4 * W)) FAKE_H=$((4 * H)) FAKE_LOG=$LOG"
+FAKEFF=${FAKEFF:-build/fakeffmpeg}
+LOG="$(cd "$T" && { pwd -W 2>/dev/null || pwd; })/ff.log"; : >"$LOG"   # a path the fakes can open on Windows too
+FF="env FAKE_W=$((4 * W)) FAKE_H=$((4 * H)) FAKE_LOG=$LOG"
+OLDPATH=$PATH; PATH="$PWD/$FAKEFF:$PATH"   # the fakes first; put back below
 V="$T/two"; mkdir "$V"; cp tests/data/tiny0.png "$V/a.png"; cp tests/data/tiny0.png "$V/b.png"
 check "directory to video" $FF $B/fake -i "$V" -o "$T/out.mp4"
 [ "$(wc -c <"$T/out.mp4")" = $((2 * 16 * W * H * 3)) ] && ok "directory to video: 2 frames, 4x size" || bad "directory to video: size" "$(wc -c <"$T/out.mp4")"
-grep -q -- "-s $((4 * W))x$((4 * H)) -framerate 24.00000 -i - .* $T/out.mp4\$" "$LOG" && ok "directory to video: size and frame rate go to ffmpeg" \
+grep -q -- "-s $((4 * W))x$((4 * H)) -framerate 24.00000 -i - .* [^ ]*out.mp4\$" "$LOG" && ok "directory to video: size and frame rate go to ffmpeg" \
   || bad "directory to video: ffmpeg command" "$(tail -1 "$LOG")"
 check "video to directory" $FF $B/fake -i "$T/out.mp4" -o "$T/vd"
 [ "$(ls "$T/vd" | tr '\n' ' ')" = "00000001.png 00000002.png " ] && ok "video to directory: frame names" || bad "video to directory: names" "$(ls "$T/vd")"
@@ -81,6 +83,7 @@ rejects "rejects -q 64" "bad value" $FF $B/fake -q 64 -i "$T/out.mp4" -o "$T/cq4
 rejects "video: ffmpeg missing" "cannot run ffprobe" env PATH=/nonexistent $B/fake -i "$T/out.mp4" -o "$T/vd2"
 rejects "video: same input and output" "same file" $FF $B/fake -i "$T/out.mp4" -o "$T/out.mp4"
 rejects "video: a frame is missing" "ended early" env FAKE_NB=5 $FF $B/fake -i "$T/out.mp4" -o "$T/vd3"
+PATH=$OLDPATH
 
 before=$(cat "$S"/*.png | cksum)
 rejects "refuses input dir == output dir" "same" $B/fake -i "$S" -o "$S"
