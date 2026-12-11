@@ -11,7 +11,7 @@ The models are in `models/`, so the programs work as unpacked. Source code:
 ## Requirements
 
 - A 64-bit x86 CPU.
-- Linux with glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 and newer), or Windows 10 version 1903 or later.
+- Linux with glibc 2.35 or later (Ubuntu 22.04, Debian 12, Fedora 36 and newer), or Windows 10 or 11.
 - For the GPU: a driver with OpenGL 4.3. On Linux that means `libEGL.so.1` (Mesa, or NVIDIA's driver); no display
   server is needed.
 - Without a usable GPU, the programs run on the CPU, which needs AVX2 and FMA (Intel since 2013, AMD since 2015).

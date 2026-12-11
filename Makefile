@@ -21,7 +21,7 @@ PLATFORM := windows-x64
 INC    += -D__USE_MINGW_ANSI_STDIO=1
 # Windows: self-contained .exe files (OpenMP, threads and C runtime linked in) with a manifest for UTF-8 paths
 EXE    := .exe
-LIBS   := -static -lopengl32 -lgdi32 -lm
+LIBS   := -static -lopengl32 -lgdi32 -lshell32 -lm
 COMMON += $(B)/common/win.o
 WINDRES ?= $(subst gcc,windres,$(CC))
 STRIP  ?= $(subst gcc,strip,$(CC))

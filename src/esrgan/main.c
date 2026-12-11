@@ -147,6 +147,7 @@ static const EsrganBackend *open_backend(const Options *o) {
 }
 
 int main(int argc, char **argv) {
+  utf8_args(&argc, &argv);
   Options o = {.model = "realesr-animevideov3", .format = "png", .scale = 4, .auto_gpu = 1, .save_threads = 2};
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];

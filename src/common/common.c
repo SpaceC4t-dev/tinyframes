@@ -6,25 +6,51 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#ifdef _WIN32
-#include <direct.h>
-#include <windows.h>
-#define mkdir(path, mode) _mkdir(path)
-#endif
 #ifndef O_BINARY
 #define O_BINARY 0
 #endif
 
 #define STB_IMAGE_IMPLEMENTATION
 #define STB_IMAGE_WRITE_IMPLEMENTATION
+#define STBI_WINDOWS_UTF8    /* stb opens files itself: UTF-8 paths through _wfopen on Windows */
+#define STBIW_WINDOWS_UTF8
 #include "stb_image.h"
 #include "stb_image_write.h"
 #include "common.h"
+#ifdef _WIN32
+#include <shellapi.h>   /* CommandLineToArgvW; after windows.h, from common.h */
+#include <direct.h>     /* _wmkdir */
+#include <io.h>         /* _wopen */
+#endif
 
 #ifdef _WIN32
-/* Paths and messages are UTF-8 (the manifest sets the process code page, src/common/win.manifest); make the console
- * show them so. */
-__attribute__((constructor)) static void utf8_console(void) { SetConsoleOutputCP(CP_UTF8); }
+static char *wide_to_utf8(const wchar_t *w) {
+  int n = WideCharToMultiByte(CP_UTF8, 0, w, -1, NULL, 0, NULL, NULL);
+  char *s = xmalloc_c(n > 0 ? (size_t)n : 1);
+  if (n <= 0) *s = 0; else WideCharToMultiByte(CP_UTF8, 0, w, -1, s, n, NULL, NULL);
+  return s;
+}
+
+static wchar_t *wpath(const char *path) {   /* never NULL: invalid UTF-8 becomes a path that does not exist */
+  wchar_t *w = utf8_to_wide(path);
+  if (!w) w = utf8_to_wide("?");
+  if (!w) die("out of memory");
+  return w;
+}
+
+void utf8_args(int *argc, char ***argv) {
+  int n;
+  wchar_t **w = CommandLineToArgvW(GetCommandLineW(), &n);
+  if (!w) return;
+  char **a = xmalloc_c(((size_t)n + 1) * sizeof *a);   /* kept for the life of the process */
+  for (int i = 0; i < n; i++) a[i] = wide_to_utf8(w[i]);
+  a[n] = NULL;
+  LocalFree(w);
+  *argc = n, *argv = a;
+  SetConsoleOutputCP(CP_UTF8);   /* so that messages with file names show right */
+}
+#else
+void utf8_args(int *argc, char ***argv) { (void)argc, (void)argv; }
 #endif
 
 static int is_sep(char c) {
@@ -104,15 +130,24 @@ void q_close(Queue *q) {
 /* ------------------------------------------------------------------ paths */
 
 int is_dir(const char *path) {
+#ifdef _WIN32
+  wchar_t *w = wpath(path);
+  DWORD a = GetFileAttributesW(w);
+  free(w);
+  return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+#else
   struct stat st;
   return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+#endif
 }
 
 #ifdef _WIN32
 /* stat() has no inode numbers on Windows: compare volume and file index instead */
 static int file_id(const char *path, BY_HANDLE_FILE_INFORMATION *info) {
-  HANDLE h = CreateFileA(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+  wchar_t *w = wpath(path);
+  HANDLE h = CreateFileW(w, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
                          FILE_FLAG_BACKUP_SEMANTICS, NULL);   /* the flag lets it open directories too */
+  free(w);
   if (h == INVALID_HANDLE_VALUE) return 0;
   int ok = GetFileInformationByHandle(h, info) != 0;
   CloseHandle(h);
@@ -131,16 +166,27 @@ int same_file(const char *a, const char *b) {
 }
 #endif
 
+static int make_dir(const char *path) {
+#ifdef _WIN32
+  wchar_t *w = wpath(path);
+  int r = _wmkdir(w);
+  free(w);
+  return r;
+#else
+  return mkdir(path, 0777);
+#endif
+}
+
 void make_dirs(const char *path) {
   char *p = fmt_alloc("%s", path);
   for (char *s = p + 1; *s; s++) {
     if (!is_sep(*s) || is_sep(s[-1]) || s[-1] == ':') continue;   /* not after "C:" or a second separator */
     char c = *s;
     *s = 0;
-    if (mkdir(p, 0777) != 0 && errno != EEXIST && !is_dir(p)) die("cannot create %s: %s", p, strerror(errno));
+    if (make_dir(p) != 0 && errno != EEXIST && !is_dir(p)) die("cannot create %s: %s", p, strerror(errno));
     *s = c;
   }
-  if (mkdir(p, 0777) != 0 && errno != EEXIST) die("cannot create %s: %s", p, strerror(errno));
+  if (make_dir(p) != 0 && errno != EEXIST) die("cannot create %s: %s", p, strerror(errno));
   if (!is_dir(p)) die("%s is not a directory", p);
   free(p);
 }
@@ -157,21 +203,45 @@ const char *path_ext(const char *path) {
 
 static int cmp_str(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
+/* directory entries' names, UTF-8 on every system; free() each */
+#ifdef _WIN32
+typedef _WDIR Dir;
+static Dir *dir_open(const char *path) {
+  wchar_t *w = wpath(path);
+  Dir *d = _wopendir(w);
+  free(w);
+  return d;
+}
+static char *dir_next(Dir *d) {
+  struct _wdirent *e = _wreaddir(d);
+  return e ? wide_to_utf8(e->d_name) : NULL;
+}
+static void dir_close(Dir *d) { _wclosedir(d); }
+#else
+typedef DIR Dir;
+static Dir *dir_open(const char *path) { return opendir(path); }
+static char *dir_next(Dir *d) {
+  struct dirent *e = readdir(d);
+  return e ? fmt_alloc("%s", e->d_name) : NULL;
+}
+static void dir_close(Dir *d) { closedir(d); }
+#endif
+
 char **list_images(const char *dir, int *count) {
-  DIR *d = opendir(dir);
+  Dir *d = dir_open(dir);
   if (!d) die("cannot open directory %s: %s", dir, strerror(errno));
   char **paths = NULL;
   int n = 0, cap = 0;
-  for (struct dirent *e; (e = readdir(d)) != NULL;) {
-    if (e->d_name[0] == '.' || !path_ext(e->d_name)) continue;
+  for (char *name; (name = dir_next(d)) != NULL; free(name)) {
+    if (name[0] == '.' || !path_ext(name)) continue;
     if (n == cap) {
       cap = cap ? cap * 2 : 64;
       paths = realloc((void *)paths, (size_t)cap * sizeof(char *));
       if (!paths) die("out of memory");
     }
-    paths[n++] = fmt_alloc("%s/%s", dir, e->d_name);
+    paths[n++] = fmt_alloc("%s/%s", dir, name);
   }
-  closedir(d);
+  dir_close(d);
   if (n > 1) qsort((void *)paths, (size_t)n, sizeof(char *), cmp_str);
   *count = n;
   return paths;
@@ -180,8 +250,12 @@ char **list_images(const char *dir, int *count) {
 char *exe_relative(const char *name) {
   char exe[4096];
 #ifdef _WIN32
-  DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
-  if (n == 0 || n >= sizeof exe) return fmt_alloc("%s", name);
+  wchar_t wexe[2048];
+  DWORD n = GetModuleFileNameW(NULL, wexe, sizeof wexe / sizeof *wexe);
+  if (n == 0 || n >= sizeof wexe / sizeof *wexe) return fmt_alloc("%s", name);
+  char *u = wide_to_utf8(wexe);
+  snprintf(exe, sizeof exe, "%s", u);
+  free(u);
 #else
   ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
   if (n <= 0) return fmt_alloc("%s", name);
@@ -332,9 +406,17 @@ const char *saver_error(void) {
 
 static int copy_file(const char *src, const char *dst) {
   if (same_file(src, dst)) return 0;   /* opening it for writing would destroy it */
+#ifdef _WIN32
+  wchar_t *ws = wpath(src), *wd = wpath(dst);
+  int in = _wopen(ws, O_RDONLY | O_BINARY);
+  int out = in < 0 ? -1 : _wopen(wd, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0644);
+  free(ws), free(wd);
+  if (in < 0) return -1;
+#else
   int in = open(src, O_RDONLY | O_BINARY);
   if (in < 0) return -1;
   int out = open(dst, O_WRONLY | O_CREAT | O_TRUNC | O_BINARY, 0644);
+#endif
   if (out < 0) { close(in); return -1; }
   char buf[1 << 15];
   int rc = 0;

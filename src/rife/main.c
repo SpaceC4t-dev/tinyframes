@@ -181,6 +181,7 @@ static void run_dir(const Options *o) {
 }
 
 int main(int argc, char **argv) {
+  utf8_args(&argc, &argv);
   Options o = {.format = "png", .auto_gpu = 1, .save_threads = 4, .timestep = 0.5f};
   for (int i = 1; i < argc; i++) {
     const char *a = argv[i];

@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<!-- Windows: UTF-8 as the process code page, so file names in any language work through the C library (Windows 10
-     1903 and later), and long paths where the system allows them. -->
+<!-- Windows: long paths where the system allows them, and UTF-8 as the process code page (Windows 10 1903 and later)
+     for anything that still reaches a narrow API. File names do not depend on it: they go through the wide API (see
+     utf8_fopen() and utf8_args() in common.h), as the C runtime ignored this setting on CI's Windows. -->
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
   <assemblyIdentity type="win32" name="tinyframes" version="1.0.0.0"/>
   <application xmlns="urn:schemas-microsoft-com:asm.v3">

@@ -18,6 +18,35 @@
 #define PRINTF_LIKE(f, a) __attribute__((format(printf, f, a)))
 #endif
 
+#ifdef _WIN32
+/* Windows: paths are UTF-8 everywhere in this code (see utf8_args()) and reach the system through its wide-character
+ * API, as the C library's narrow functions would read them in the legacy code page. */
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+static inline wchar_t *utf8_to_wide(const char *s) {   /* free() it; NULL if s is not valid UTF-8 */
+  int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, NULL, 0);
+  wchar_t *w = n > 0 ? malloc((size_t)n * sizeof *w) : NULL;
+  if (w) MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, s, -1, w, n);
+  return w;
+}
+static inline FILE *utf8_fopen(const char *path, const char *mode) {
+  wchar_t *wp = utf8_to_wide(path), *wm = utf8_to_wide(mode);
+  FILE *f = wp && wm ? _wfopen(wp, wm) : NULL;
+  free(wp), free(wm);
+  return f;
+}
+#define fopen utf8_fopen
+#endif
+
+/* On Windows, replace argv with the UTF-8 command line (the C runtime's argv is in the legacy code page, which cannot
+ * hold every file name); elsewhere nothing to do. Call first thing in main(). */
+void utf8_args(int *argc, char ***argv);
+
 #ifndef TF_VERSION
 #define TF_VERSION "dev"   /* the Makefile passes git describe */
 #endif
