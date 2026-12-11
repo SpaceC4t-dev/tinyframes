@@ -657,8 +657,9 @@ static void detect_caches(void) {
     }
   }
   if (getenv("RIFE_VERBOSE"))
-    fprintf(stderr, "Caches: L2 %zu KB/core, L3 %zu KB x %zu (%zu KB total)\n", g_cache.l2 >> 10,
-         g_cache.l3_slice >> 10, g_cache.l3_total / g_cache.l3_slice, g_cache.l3_total >> 10);
+    fprintf(stderr, "Caches: L2 %u KB/core, L3 %u KB x %u (%u KB total)\n", (unsigned)(g_cache.l2 >> 10),   /* no %zu: */
+         (unsigned)(g_cache.l3_slice >> 10), (unsigned)(g_cache.l3_total / g_cache.l3_slice),   /* older mingw */
+         (unsigned)(g_cache.l3_total >> 10));                                                    /* lint rejects it */
 }
 
 
