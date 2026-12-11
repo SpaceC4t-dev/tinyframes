@@ -101,7 +101,7 @@ jobs:
           name: windows-tests
           path: build
       - run: |
-          unzip -q tinyframes-*-windows-x64.zip
+          7z x -bd tinyframes-*-windows-x64.zip >/dev/null   # Git Bash has no unzip
           mv tinyframes-*-windows-x64/tinyrife.exe tinyframes-*-windows-x64/tinyesrgan.exe tinyframes-*-windows-x64/models .
       - run: build/rife/test_kernels.exe
       - run: tests/rife/run.sh
