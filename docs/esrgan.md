@@ -86,6 +86,33 @@ One image including setup, Ryzen 5 PRO 4650U (6 threads) and its Radeon iGPU:
 At 256x256, x4plus takes 2.8 s on the GPU; of the 2.1 s of GPU time, the Winograd GEMM is about half and its input and
 output transforms about a fifth each.
 
+Against realesrgan-ncnn-vulkan 20220424 (fp16, Vulkan via RADV) on the same iGPU, both at their defaults, wall time:
+
+| model | input | GL | ncnn |
+|---|---|---|---|
+| animevideov3 | 320x180 | **0.23 s** | 0.41 s |
+| animevideov3 | 640x480 | **0.73 s** | 1.17 s |
+| animevideov3 | 1280x720 | **1.91 s** | 3.08 s |
+| animevideov3 | 1920x1080 | **4.19 s** | 6.60 s |
+| x4plus-anime | 128x128 | **0.34 s** | 0.93 s |
+| x4plus-anime | 256x256 | **0.93 s** | 2.32 s |
+| x4plus | 128x128 | **0.87 s** | 2.63 s |
+| x4plus | 256x256 | **2.46 s** | 6.89 s (`-t 128`) |
+
+20 frames in directory mode:
+
+| model | input | GL | ncnn |
+|---|---|---|---|
+| animevideov3 | 640x480 | **9.5 s** | 15.9 s |
+| animevideov3 | 1280x720 | **31.6 s** | 46.3 s |
+| x4plus-anime | 256x256 | **14.1 s** | 36.4 s (`-t 128`) |
+| x4plus | 128x128 | **11.0 s** | 32.3 s (`-t 128`) |
+
+With its automatic tile size, ncnn's x4plus at 256x256 (and `-t 200` or more) and x4plus-anime in directory mode
+fail with `vkQueueSubmit failed -4`: the GPU job runs past the amdgpu timeout and is killed, and the output is mostly
+black. Its numbers above marked `-t 128` use the largest tile that worked. Where ncnn works, its output is on average
+0.1-1.2 uint8 levels from tinyesrgan's.
+
 ## Accuracy
 
 Weights are the fp16 ncnn files, computed in fp32. Against the PyTorch models with the official `.pth` weights (through
